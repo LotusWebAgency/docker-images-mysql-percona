@@ -231,7 +231,7 @@ ARG SERIES PS_VERSION PXB_VERSION UARCH PGO
 LABEL org.opencontainers.image.title="mysql-percona" \
       org.opencontainers.image.description="Percona Server for MySQL compiled from source on Wolfi, XtraBackup included, auto TLS, Docker-secrets support, unprivileged mysql user." \
       org.opencontainers.image.url="https://hub.docker.com/r/lotuswebagency/mysql-percona" \
-      org.opencontainers.image.source="https://github.com/LotusWebAgency/mysql-percona" \
+      org.opencontainers.image.source="https://github.com/LotusWebAgency/docker-images-mysql-percona" \
       org.opencontainers.image.vendor="Lotus Web Agency" \
       org.opencontainers.image.authors="Vasilii Dementev https://vasiliidementev.com" \
       org.opencontainers.image.licenses="MIT AND GPL-2.0-only" \

@@ -77,7 +77,7 @@ Anything that changes behavior you may depend on is described in the README unde
 ## Getting help
 
 Open an issue at
-[github.com/LotusWebAgency/mysql-percona/issues](https://github.com/LotusWebAgency/mysql-percona/issues).
+[github.com/LotusWebAgency/docker-images-mysql-percona/issues](https://github.com/LotusWebAgency/docker-images-mysql-percona/issues).
 Include the tag and digest (`docker image inspect --format '{{.RepoDigests}}' <image>`), the `docker run`
 or Compose settings, the container's memory and CPU limits, and the first `[ERROR]` lines of the server
 log. Do not paste passwords or certificates.
