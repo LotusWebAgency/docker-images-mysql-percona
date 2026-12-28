@@ -55,6 +55,19 @@ wait_healthy() {
     return 1
 }
 
+# The entrypoint's bootstrap runs in the background and may still be working
+# when the healthcheck first passes.
+wait_bootstrap() {
+    local name="$1" log
+    for _ in $(seq 1 60); do
+        log="$(docker logs "$name" 2>&1)"
+        grep -q 'start-time bootstrap complete' <<<"$log" && return 0
+        sleep 1
+    done
+    docker logs --tail 30 "$name" 2>&1
+    return 1
+}
+
 # q NAME SQL — as root, batch mode, quiet (for assertions)
 q() { docker exec -e MYSQL_PWD="$ROOT_PW" "$1" mysql -uroot -N -B -e "$2" 2>/dev/null; }
 # qx NAME SQL — same, but errors are shown: setup that fails silently wastes an hour
@@ -104,6 +117,7 @@ step "Source server"
 docker volume create pxb-backup >/dev/null
 start pxb-src -e MYSQL_BACKUP_PASSWORD="$BKP_PW" -e MYSQL_BACKUP_HOST='%' -e MYSQL_SERVER_ID=1
 if wait_healthy pxb-src; then pass "starts and reports healthy"; else fail "did not become healthy"; exit 1; fi
+wait_bootstrap pxb-src && pass "start-time bootstrap completed" || fail "start-time bootstrap did not complete"
 
 q pxb-src "CREATE DATABASE shop;
 CREATE TABLE shop.t (id INT PRIMARY KEY, v VARCHAR(32)) ENGINE=InnoDB;

@@ -79,4 +79,5 @@ while IFS= read -r f; do
 done < <(find "$D" -type f)
 suid="$(docker run --rm --init --label claude.adhoc=1 --network none --entrypoint sh "$IMAGE" -c 'find / -xdev -type f -perm /6000 2>/dev/null | wc -l')"
 echo "$IMAGE: $total ELF files, $bad failing, $base Wolfi-packaged with findings; stack protector in $canary, fortify in $fortify; aarch64 files $arm ($bti bti, $pac paciasp); setuid/setgid files: $suid"
-[ "$bad" -eq 0 ] && [ "$suid" -eq 0 ]
+# Nothing audited (a failed docker cp, a moved path) is not a pass.
+[ "$total" -gt 0 ] && [ "$bad" -eq 0 ] && [ "$suid" -eq 0 ]
