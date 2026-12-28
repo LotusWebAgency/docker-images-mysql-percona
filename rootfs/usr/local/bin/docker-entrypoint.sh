@@ -212,9 +212,10 @@ docker_setup_env() {
   case "$MYSQL_BACKUP_USER" in
     ''|*[!A-Za-z0-9_]*) mysql_error "MYSQL_BACKUP_USER may only contain letters, digits and _ , got '$MYSQL_BACKUP_USER'" ;;
   esac
-  # The bootstrap resets this account's password and grants on every start.
-  case "$MYSQL_BACKUP_USER" in
-    root|ping) mysql_error "MYSQL_BACKUP_USER may not be '$MYSQL_BACKUP_USER', a reserved account" ;;
+  # With a password set, the bootstrap resets this account's password and grants
+  # on every start. Without one it leaves the account alone.
+  case "$MYSQL_BACKUP_PASSWORD:$MYSQL_BACKUP_USER" in
+    ?*:root|?*:ping) mysql_error "MYSQL_BACKUP_USER may not be '$MYSQL_BACKUP_USER', a reserved account" ;;
   esac
   case "$MYSQL_BACKUP_HOST" in
     *[!A-Za-z0-9.:_%-]*) mysql_error "MYSQL_BACKUP_HOST is not a valid host pattern: '$MYSQL_BACKUP_HOST'" ;;

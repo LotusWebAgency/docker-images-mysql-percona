@@ -215,7 +215,7 @@ escaped before they reach SQL.
 | `MYSQL_ONETIME_PASSWORD` | | Any non-empty value expires the root password after init. Change it in an interactive `mysql` session, then update `MYSQL_ROOT_PASSWORD`. |
 | `MYSQL_INITDB_SKIP_TZINFO` | | Any non-empty value skips loading the time zone tables. |
 | `MYSQL_BACKUP_PASSWORD` | | Creates the backup account (below) with this password. |
-| `MYSQL_BACKUP_USER` | `xtrabackup` | Backup account name. Letters, digits and `_` only; not `root` or `ping`. |
+| `MYSQL_BACKUP_USER` | `xtrabackup` | Backup account name. Letters, digits and `_` only; not `root` or `ping` with a backup password. |
 | `MYSQL_BACKUP_HOST` | | An extra host pattern for the backup account, for CLONE or remote backups. |
 | `MYSQL_HEALTHCHECK_DISABLE` | | Any non-empty value skips creating the `ping` account. |
 | `MYSQL_ALWAYS_TIMEOUT` | `900` | Seconds, by the clock, the start-time bootstrap waits for the server. |

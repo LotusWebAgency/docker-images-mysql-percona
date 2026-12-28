@@ -341,6 +341,10 @@ fi
 remove onetime
 
 step "Reserved backup account names"
+run nobackup -e MYSQL_ROOT_PASSWORD="$ROOT_PW" -e MYSQL_BACKUP_USER=root
+check "MYSQL_BACKUP_USER=root without a backup password starts" wait_bootstrap nobackup
+check "and root keeps its password" login nobackup root "$ROOT_PW"
+remove nobackup
 for name in root ping; do
     run "reserved-$name" -e MYSQL_ROOT_PASSWORD="$ROOT_PW" -e MYSQL_BACKUP_USER="$name" -e MYSQL_BACKUP_PASSWORD="$BKP_PW"
     wait_for 60 exited "reserved-$name"
