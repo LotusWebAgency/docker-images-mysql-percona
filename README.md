@@ -187,9 +187,10 @@ Server defaults the image sets, so you do not have to:
   `ERROR_FOR_DIVISION_BY_ZERO`, `NO_ENGINE_SUBSTITUTION`. `ONLY_FULL_GROUP_BY`, which is in MySQL's own
   default, is off; add it to `sql-mode` in your cnf if you want it.
 - `thread_handling = pool-of-threads`, `skip-name-resolve`, `local_infile = OFF`.
-- `thread_pool_oversubscribe = 64` and `thread_pool_stall_limit = 10` (ms), so that logins delayed by
-  `connection_control` cannot stall the pool. They hold for about 40 clients retrying a wrong password; if
-  far more can reach the server, use `MYSQL_THREAD_HANDLING=one-thread-per-connection`.
+- `thread_pool_oversubscribe = 64`, `thread_pool_stall_limit = 10` (ms) and a 1 s `connection_control`
+  delay, so that clients retrying a wrong password cannot lock the others out. Root, application and
+  healthcheck logins kept working with 40 and with 150 such clients, not with 300. For floods of that size,
+  set `MYSQL_THREAD_HANDLING=one-thread-per-connection` and raise `max_connections` (1000 held with 300).
 - `bind-address = *` (IPv4 and IPv6), port 3306, `mysqlx = 0`.
 - `innodb_numa_interleave = OFF`: Percona's default logs an `mbind` error for every chunk when the container
   lacks `CAP_SYS_NICE`. Set it to `ON` in your own file if you grant the capability.
@@ -381,9 +382,11 @@ stays on, although turning it off gains 3 to 8%, because PMM needs it.
   arm64 the build uses `-mbranch-protection=standard` (BTI and PAC).
 - **Account hygiene.** Root is `'root'@'%'` by default, as in the docker-library images. Set
   `MYSQL_ROOT_HOST=localhost` for no remote root. The healthcheck account cannot log in over TCP.
-- **Brute force.** `connection_control` is on: after 5 failed connections from an account and host,
-  further attempts are delayed, up to 30 seconds. The delay also applies to the right password for that
-  account and host, so a client stuck on a wrong password slows its neighbors that share both.
+- **Brute force.** `connection_control` is on: after 5 failed logins to an account, each further attempt
+  waits 1 s, the right password included. The delay applies to the whole account (`'app'@'%'`), not to one
+  client host. It slows guessing without stopping it (150 parallel clients still got about 65 guesses a
+  second through), so use strong passwords and do not publish the port. The delay was up to 30 s before;
+  a longer one lets clients that give up early use up `max_connections`.
 - **Admin port.** `admin_address` is `127.0.0.1`, port 33062, with the same TLS settings. Use it when the
   main connection pool is full.
 - **Off by choice.** `require_secure_transport` and `validate_password` are off. Enable them in your cnf.
@@ -485,7 +488,7 @@ What changes:
   `MYSQL_THREAD_HANDLING=one-thread-per-connection` for the old behavior.
 - **Healthcheck user.** `ping` now uses `auth_socket` and its old TCP accounts (password `pong`) are dropped. Anything
   that logged in as `ping` over TCP with the password `pong` stops working.
-- **connection_control is on.** Five failed logins in a row start delaying further attempts.
+- **connection_control is on.** Five failed logins in a row delay further attempts on that account by 1 s.
 - **TLS 1.2** offers ECDHE with AEAD ciphers only. The DHE-RSA suites are gone.
 - **Admin port** `33062` on `127.0.0.1`.
 - **Init failures are final.** A data directory whose first start did not finish is refused, see

@@ -238,12 +238,12 @@ step "Failed-login flood on 2 CPUs"
 run flood --cpus=2 --memory=2g -e MYSQL_ROOT_PASSWORD="$ROOT_PW" -e MYSQL_DATABASE=app \
     -e MYSQL_USER=app -e MYSQL_PASSWORD="$APP_PW"
 if wait_bootstrap flood; then
-    # 40 clients: half wait out each delay, half give up after 2 s and retry.
+    # 40 clients that give up after 2 s and retry: each attempt the server still
+    # delays keeps its connection, so a long delay uses up max_connections.
     # shellcheck disable=SC2016 # expanded in the flood container
-    docker run -d --name "${RUN_ID}-attacker" --network "$NET" --label claude.adhoc=1 --entrypoint bash "$IMAGE" -c '
+    docker run -d --name "${RUN_ID}-attacker" --network "$NET" --label claude.adhoc=1 --cpus=2 --entrypoint bash "$IMAGE" -c '
         for i in $(seq 40); do
-            t=60; [ $((i % 2)) -eq 0 ] || t=2
-            while :; do MYSQL_PWD=wrong timeout 70 mysql --no-defaults --connect-timeout=$t -h "$0" -uroot -e "SELECT 1"; sleep 0.1; done >/dev/null 2>&1 &
+            while :; do MYSQL_PWD=wrong timeout 2 mysql --no-defaults -h "$0" -uroot -e "SELECT 1"; sleep 0.1; done >/dev/null 2>&1 &
         done; wait' "${RUN_ID}-flood" >/dev/null
     sleep 45
     worst=0; bad=0
