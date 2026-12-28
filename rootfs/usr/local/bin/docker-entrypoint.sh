@@ -348,19 +348,59 @@ EOF
 # ca.pem keep working across image updates.
 SSL_DIR='/etc/mysql/ssl'
 SSL_CA_SUBJECT='mysql-percona auto-generated CA'
+# ca.pem last: a set is complete only once it is there.
+SSL_FILES=( server-cert.pem server-key.pem ca.pem )
+
+# usage: _ssl_from_image FILE subject|issuer
+_ssl_from_image() {
+  grep -qF "$SSL_CA_SUBJECT" <<<"$(openssl x509 -in "$1" -noout "-$2" 2>/dev/null)"
+}
+
+# usage: _ssl_key_matches DIR -> the key opens without a passphrase and belongs to the certificate
+_ssl_key_matches() {
+  local key cert
+  key="$(openssl pkey -in "$1/server-key.pem" -passin pass: -pubout 2>/dev/null)" || return 1
+  cert="$(openssl x509 -in "$1/server-cert.pem" -noout -pubkey 2>/dev/null)" || return 1
+  [ "$key" = "$cert" ]
+}
+
+# usage: _ssl_set_usable DIR -> the server can load the files and ca.pem verifies
+# the certificate. Level 2 is the server's: no short keys or weak signatures.
+_ssl_set_usable() {
+  openssl verify -auth_level 2 -partial_chain -no-CApath -no-CAstore -CAfile "$1/ca.pem" \
+    -untrusted "$1/server-cert.pem" "$1/server-cert.pem" >/dev/null 2>&1 && _ssl_key_matches "$1"
+}
+
+# usage: _ssl_own_partial_set DIR -> some files are missing and those present are
+# the image's own, so replacing them loses nothing of the user's.
+_ssl_own_partial_set() {
+  local ca="$1/ca.pem" cert="$1/server-cert.pem" key="$1/server-key.pem"
+  [ ! -e "$ca" ] || [ ! -e "$cert" ] || [ ! -e "$key" ] || return 1
+  [ -e "$ca" ] || [ -e "$cert" ] || return 1
+  [ ! -e "$ca" ] || _ssl_from_image "$ca" subject || return 1
+  [ ! -e "$cert" ] || _ssl_from_image "$cert" issuer || return 1
+  [ ! -e "$key" ] || _ssl_key_matches "$1"
+}
 
 mysql_generate_ssl_certs() {
-  local ssl_dir="$SSL_DIR" dir="${DATADIR%/}"
+  local ssl_dir="$SSL_DIR" dir="${DATADIR%/}" f found=''
   if [ -f "$ssl_dir/server-cert.pem" ]; then
     mysql_note "SSL certificates already exist, skipping generation"
     return
   fi
-  if [ -s "$dir/ca.pem" ] && [ -s "$dir/server-cert.pem" ] && [ -s "$dir/server-key.pem" ]; then
-    ( umask 077; cp "$dir/ca.pem" "$dir/server-cert.pem" "$dir/server-key.pem" "$ssl_dir/" ) \
-      || mysql_error "Could not copy the TLS certificates from $dir to $ssl_dir"
-    chmod 644 "$ssl_dir/ca.pem" "$ssl_dir/server-cert.pem"
-    mysql_note "TLS certificates restored from the data directory"
-    return
+  for f in "${SSL_FILES[@]}"; do
+    [ ! -e "$dir/$f" ] || found=1
+  done
+  if [ -n "$found" ]; then
+    if _ssl_set_usable "$dir"; then
+      # server-cert.pem last: it is what says the copy is done.
+      ( umask 077; cp "$dir/ca.pem" "$dir/server-key.pem" "$dir/server-cert.pem" "$ssl_dir/" ) \
+        || mysql_error "Could not copy the TLS certificates from $dir to $ssl_dir"
+      chmod 644 "$ssl_dir/ca.pem" "$ssl_dir/server-cert.pem"
+      mysql_note "TLS certificates restored from the data directory"
+      return
+    fi
+    _ssl_own_partial_set "$dir" || mysql_warn "The TLS files in $dir cannot be used (incomplete, expired, wrong CA or key, encrypted or weak key, or unreadable). They are left as they are, and this container serves a temporary certificate from a new CA. Fix or remove them."
   fi
   # A throwaway CA signs one ECDSA P-256 server certificate, and its key is
   # deleted right away: clients can verify against ca.pem (ssl-mode=VERIFY_CA),
@@ -387,13 +427,27 @@ mysql_generate_ssl_certs() {
 # Only certificates generated here are copied: a mounted key stays where it is.
 # Called once the data directory is initialized (--initialize wants it empty).
 mysql_persist_ssl_certs() {
-  local dir="${DATADIR%/}" f
-  grep -qF "$SSL_CA_SUBJECT" <<<"$(openssl x509 -in "$SSL_DIR/ca.pem" -noout -subject 2>/dev/null)" || return 0
-  for f in ca.pem server-cert.pem server-key.pem; do
-    [ ! -e "$dir/$f" ] || return 0
+  local dir="${DATADIR%/}" f replace=''
+  _ssl_from_image "$SSL_DIR/ca.pem" subject && _ssl_from_image "$SSL_DIR/server-cert.pem" issuer || return 0
+  if _ssl_own_partial_set "$dir"; then
+    mysql_warn "The TLS files kept in $dir are incomplete: replacing them, clients need the new ca.pem"
+    replace=1
+  else
+    for f in "${SSL_FILES[@]}"; do
+      [ ! -e "$dir/$f" ] || return 0
+    done
+  fi
+  # All copied before any is renamed into place.
+  for f in "${SSL_FILES[@]}"; do
+    if ! { rm -f "$dir/$f.tmp" && ( umask 077; cp "$SSL_DIR/$f" "$dir/$f.tmp" ); }; then
+      mysql_warn "Could not keep $f in $dir: the next container gets a new certificate"
+      return 0
+    fi
   done
-  for f in server-key.pem server-cert.pem ca.pem; do
-    if ! { ( umask 077; cp "$SSL_DIR/$f" "$dir/$f.tmp" ) && mv "$dir/$f.tmp" "$dir/$f"; }; then
+  # An old file next to a new one would not be recognized after an interruption.
+  [ -z "$replace" ] || rm -f "$dir/ca.pem" "$dir/server-cert.pem" "$dir/server-key.pem" || return 0
+  for f in "${SSL_FILES[@]}"; do
+    if ! mv -f "$dir/$f.tmp" "$dir/$f"; then
       mysql_warn "Could not keep $f in $dir: the next container gets a new certificate"
       return 0
     fi

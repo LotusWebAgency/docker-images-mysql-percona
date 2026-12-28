@@ -299,6 +299,11 @@ the key readable by UID 1001 only. A new container copies them back, so an image
 data directory that already holds all three (from `percona/percona-server` or MySQL) is served with them.
 To rotate, delete them there and recreate the container.
 
+They are used only if they work: not expired, the certificate signed by `ca.pem`, the key matching it,
+unencrypted and at least RSA 2048 or EC 224 bits. Otherwise, or if one is missing, the entrypoint warns,
+leaves the files as they are and serves a temporary certificate from a new CA in every new container. An
+incomplete set that the image wrote itself is replaced.
+
 That suits `ssl-mode=VERIFY_CA` with `ca.pem` copied to the client. For `VERIFY_IDENTITY`, mount your own
 certificate, key and CA at those three paths and the entrypoint leaves them alone. The clients in the image
 do not verify the server unless you pass `--ssl-mode` and `--ssl-ca`.

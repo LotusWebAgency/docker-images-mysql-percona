@@ -66,6 +66,11 @@ healthcheck() {
 q() { docker exec -e MYSQL_PWD="${3-$ROOT_PW}" "${RUN_ID}-$1" mysql -uroot -N -B -e "$2" 2>/dev/null; }
 # login NAME USER PASSWORD — over TCP from the server container
 login() { [ "$(docker exec -e MYSQL_PWD="$3" "${RUN_ID}-$1" mysql -h127.0.0.1 -u"$2" -N -B -e 'SELECT 1' 2>/dev/null)" = 1 ]; }
+# in_volume NAME SCRIPT — sh in a throwaway container, inside NAME's data directory
+in_volume() {
+    docker run --rm --network none --label claude.adhoc=1 -v "${RUN_ID}-$1-data:/var/lib/mysql" \
+        --entrypoint sh "$IMAGE" -ec "cd /var/lib/mysql; $2"
+}
 ca_of() { docker exec "${RUN_ID}-$1" cat "$2/ca.pem" 2>/dev/null; }
 # A client in its own container, with the image's default client options.
 remote() {
@@ -142,6 +147,94 @@ if wait_bootstrap main; then
 else
     fail "restart did not finish its bootstrap"
 fi
+
+step "TLS files the image did not generate, or only partly"
+tls_env=(-e MYSQL_ROOT_PASSWORD="$ROOT_PW" -e MYSQL_DATABASE=app -e MYSQL_USER=app -e MYSQL_PASSWORD="$APP_PW")
+# A new container on the same data directory.
+new_tls() {
+    docker stop -t 60 "${RUN_ID}-tls" >/dev/null 2>&1; remove tls
+    VOLUME=tls run tls "${tls_env[@]}"
+    wait_bootstrap tls
+}
+# TCP with the CA the server's own files name.
+verified() {
+    [ "$(docker exec -e MYSQL_PWD="$APP_PW" "${RUN_ID}-tls" mysql -h127.0.0.1 -uapp --ssl-mode=VERIFY_CA \
+        --ssl-ca=/etc/mysql/ssl/ca.pem -N -B -e 'SELECT 1' 2>/dev/null)" = 1 ]
+}
+sums() { in_volume tls 'sha256sum ca.pem server-cert.pem server-key.pem 2>&1 || :'; }
+# usage: user_set NEWKEY VALIDITY THEN — the user's own CA and certificate, then THEN
+user_set() {
+    in_volume tls "rm -f ca.pem server-cert.pem server-key.pem
+        openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc -days 30 \
+            -keyout /tmp/ca.key -out ca.pem -subj /CN=user-ca 2>/dev/null
+        openssl req -x509 -newkey $1 -noenc $2 -CA ca.pem -CAkey /tmp/ca.key -keyout server-key.pem \
+            -out server-cert.pem -subj /CN=user -addext basicConstraints=critical,CA:FALSE 2>/dev/null
+        $3"
+}
+# usage: left_alone LABEL — a new container works and touches none of the files
+left_alone() {
+    local before
+    before="$(sums)"
+    if ! new_tls; then fail "$1: did not start"; return; fi
+    check "$1: verified TLS login works" verified
+    check "$1: files untouched" test "$(sums)" = "$before"
+    check "$1: warned" logged tls 'TLS files in .* cannot be used'
+}
+# usage: replaced LABEL — the image's own partial set is completed and kept
+replaced() {
+    local ca
+    if ! new_tls; then fail "$1: did not start"; return; fi
+    check "$1: warned" logged tls 'TLS files kept in .* are incomplete'
+    ca="$(ca_of tls /etc/mysql/ssl)"
+    check "$1: a complete set is kept" test -n "$ca" -a "$ca" = "$(ca_of tls /var/lib/mysql)"
+    new_tls
+    check "$1: the next container has the same CA" test "$(ca_of tls /etc/mysql/ssl)" = "$ca"
+    check "$1: and verifies" verified
+}
+
+run tls "${tls_env[@]}"
+if wait_bootstrap tls; then
+    in_volume tls 'rm ca.pem'
+    replaced "CA missing"
+    in_volume tls 'rm ca.pem server-key.pem; echo partial > server-key.pem.tmp'
+    replaced "interrupted copy"
+
+    user_set rsa:2048 '-days 30' 'rm ca.pem'
+    left_alone "the user's set without a CA"
+    user_set rsa:2048 '-days 30' 'openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out server-key.pem'
+    left_alone "mismatched key"
+    user_set rsa:2048 '-days 30' 'openssl pkey -in server-key.pem -aes256 -passout pass:x -out /tmp/k; cat /tmp/k > server-key.pem'
+    left_alone "encrypted key"
+    user_set rsa:1024 '-days 30' :
+    left_alone "RSA-1024"
+    user_set rsa:2048 '-days 30' 'echo junk > ca.pem'
+    left_alone "corrupt CA"
+    user_set rsa:2048 '-not_before 20200101000000Z -not_after 20200102000000Z' :
+    left_alone "expired certificate"
+
+    user_set rsa:2048 '-days 30' :
+    if new_tls; then
+        check "the user's working set is served" test "$(ca_of tls /etc/mysql/ssl)" = "$(ca_of tls /var/lib/mysql)"
+        check "and verifies" verified
+    else
+        fail "did not start with the user's own certificates"
+    fi
+    # The kind percona/percona-server and MySQL leave in a data directory.
+    in_volume tls 'rm ca.pem server-cert.pem server-key.pem
+        mysqld --no-defaults --initialize-insecure --datadir=/tmp/d >/dev/null 2>&1
+        mysqld --no-defaults --datadir=/tmp/d --socket=/tmp/s --pid-file=/tmp/p --mysqlx=OFF --skip-networking \
+            --daemonize >/dev/null 2>&1
+        cp /tmp/d/ca.pem /tmp/d/server-cert.pem /tmp/d/server-key.pem .'
+    if new_tls; then
+        check "a set MySQL generated itself is served" test "$(ca_of tls /etc/mysql/ssl)" = "$(ca_of tls /var/lib/mysql)"
+        check "and verifies" verified
+    else
+        fail "did not start with MySQL's own certificates"
+    fi
+else
+    fail "server did not start"
+fi
+remove tls
 
 step "A failure on one backup account host is reported"
 q main "GRANT SYSTEM_USER ON *.* TO 'xtrabackup'@'localhost'; REVOKE SYSTEM_USER ON *.* FROM 'root'@'localhost';"
