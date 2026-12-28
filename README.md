@@ -119,6 +119,7 @@ services:
   db:
     image: lotuswebagency/mysql-percona:8.4
     restart: unless-stopped
+    stop_grace_period: 2m  # time for a clean shutdown
     mem_limit: 4g          # buffer pool and redo log: 2 GB each
     cpus: 2                # thread pool size: 2
     environment:
@@ -146,6 +147,25 @@ Files in `/docker-entrypoint-initdb.d` (`.sh`, `.sql`, `.sql.gz`, `.sql.bz2`, `.
 once, when the data directory is created. Files in `/docker-entrypoint-always.d` run on every start,
 see [Start-time bootstrap](#start-time-bootstrap).
 
+### First start
+
+The healthcheck fails until the init scripts have finished and the real server is up, because the `ping`
+account is created last. With long init scripts, raise the healthcheck's start period, and do not let an
+orchestrator replace the container for being unhealthy. The temporary init server listens on the socket
+only, so a healthcheck of your own should connect over TCP (`-h127.0.0.1`): over the socket,
+`mysqladmin ping` succeeds while the scripts still run.
+
+If the first start fails or is interrupted, the marker `/var/lib/mysql/.init-incomplete` stays and every
+later start exits with a message naming the volume, because accounts or scripts may be missing. Fix the
+cause, remove or empty the volume, and start again. Nothing is deleted automatically. If you know the data
+is complete, delete the marker.
+
+### Stopping
+
+Docker kills a container 10 seconds after `docker stop`, which is too short for a busy server to shut down
+cleanly. Set `stop_grace_period: 2m` in Compose, `--stop-timeout 120` with `docker run`, or
+`terminationGracePeriodSeconds` in Kubernetes.
+
 ## Configuration
 
 ### Config files
@@ -164,8 +184,12 @@ Server defaults the image sets, so you do not have to:
 - UTF-8: `utf8mb4` with `utf8mb4_0900_ai_ci`.
 - GTID on: `gtid_mode` and `enforce_gtid_consistency` are `ON`, and `log_replica_updates` is `ON`.
 - Strict SQL mode: `STRICT_TRANS_TABLES`, `STRICT_ALL_TABLES`, `NO_ZERO_IN_DATE`, `NO_ZERO_DATE`,
-  `ERROR_FOR_DIVISION_BY_ZERO`, `NO_ENGINE_SUBSTITUTION`.
+  `ERROR_FOR_DIVISION_BY_ZERO`, `NO_ENGINE_SUBSTITUTION`. `ONLY_FULL_GROUP_BY`, which is in MySQL's own
+  default, is off; add it to `sql-mode` in your cnf if you want it.
 - `thread_handling = pool-of-threads`, `skip-name-resolve`, `local_infile = OFF`.
+- `thread_pool_oversubscribe = 64` and `thread_pool_stall_limit = 10` (ms), so that logins delayed by
+  `connection_control` cannot stall the pool. They hold for about 40 clients retrying a wrong password; if
+  far more can reach the server, use `MYSQL_THREAD_HANDLING=one-thread-per-connection`.
 - `bind-address = *` (IPv4 and IPv6), port 3306, `mysqlx = 0`.
 - `innodb_numa_interleave = OFF`: Percona's default logs an `mbind` error for every chunk when the container
   lacks `CAP_SYS_NICE`. Set it to `ON` in your own file if you grant the capability.
@@ -187,13 +211,13 @@ escaped before they reach SQL.
 | `MYSQL_ROOT_HOST` | `%` | Host part of the root account. `localhost` means no remote root. |
 | `MYSQL_DATABASE` | | Database to create on first start. |
 | `MYSQL_USER`, `MYSQL_PASSWORD` | | Account created with all privileges on `MYSQL_DATABASE`. `MYSQL_USER` cannot be `root`. |
-| `MYSQL_ONETIME_PASSWORD` | | Any non-empty value expires the root password after init. |
+| `MYSQL_ONETIME_PASSWORD` | | Any non-empty value expires the root password after init. Change it in an interactive `mysql` session, then update `MYSQL_ROOT_PASSWORD`. |
 | `MYSQL_INITDB_SKIP_TZINFO` | | Any non-empty value skips loading the time zone tables. |
 | `MYSQL_BACKUP_PASSWORD` | | Creates the backup account (below) with this password. |
-| `MYSQL_BACKUP_USER` | `xtrabackup` | Backup account name. Letters, digits and `_` only. |
+| `MYSQL_BACKUP_USER` | `xtrabackup` | Backup account name. Letters, digits and `_` only; not `root` or `ping`. |
 | `MYSQL_BACKUP_HOST` | | An extra host pattern for the backup account, for CLONE or remote backups. |
 | `MYSQL_HEALTHCHECK_DISABLE` | | Any non-empty value skips creating the `ping` account. |
-| `MYSQL_ALWAYS_TIMEOUT` | `900` | Seconds the start-time bootstrap waits for the server. |
+| `MYSQL_ALWAYS_TIMEOUT` | `900` | Seconds, by the clock, the start-time bootstrap waits for the server. |
 | `MYSQL_SERVER_ID` | | Non-negative integer. Written to `env.d/99-env.cnf`. |
 | `MYSQL_REPORT_HOST` | | `report_host` for replication. |
 | `MYSQL_READ_ONLY`, `MYSQL_SUPER_READ_ONLY` | | `ON` or `OFF`. Also accepts `1`, `0`, `true`, `false`, `yes`, `no`. |
@@ -215,6 +239,7 @@ written to `env.d`, the last option file read), then a value in your cnf files, 
 | `innodb_buffer_pool_size` | 50% of the container memory limit, rounded down to a multiple of chunk size times instances, at least 128 MB. One instance per GB of pool, 1 to 8. |
 | `innodb_redo_log_capacity` | The buffer pool size, capped at 8 GB. Left to you if your cnf sets the buffer pool, `innodb_log_file_size` or `innodb_redo_log_capacity`. |
 | `thread_pool_size` | The CPU quota (`--cpus`, rounded up, never above the CPUs the container sees). |
+| `temptable_max_ram` (8.4) | 3% of the memory limit, 128 MB to 4 GB. 8.4's own default follows the host's RAM; 9.7 has a fixed 1 GB. |
 
 Examples measured by the compatibility test: `--memory=2g --cpus=2` gives a 1024 MB buffer pool, 1024 MB
 redo log, and a pool size of 2. `--memory=6g --cpus=1.5` gives 3072 MB, 3072 MB, and 2.
@@ -230,9 +255,8 @@ Edge cases:
 
 ### Start-time bootstrap
 
-After `mysqld` is up, on every start and in the background, the entrypoint applies idempotent setup. It is
-skipped when the server is `super_read_only`, because those writes arrive through replication. A failure is
-logged at `[ERROR]` and does not stop `mysqld`.
+After `mysqld` is up, on every start and in the background, the entrypoint applies idempotent setup. A
+failure is logged at `[ERROR]` and does not stop `mysqld`.
 
 - **Healthcheck account.** `'ping'@'localhost'` uses `auth_socket AS 'mysql'`, has `USAGE` only and
   `MAX_USER_CONNECTIONS 3`, and has no password and no network host. The healthcheck connects over the
@@ -246,7 +270,21 @@ logged at `[ERROR]` and does not stop `mysqld`.
   `mysql.component`.
 - **Always files.** `/docker-entrypoint-always.d/*` (`.sh`, `.sql`, and the compressed `.sql` forms) run in
   name order on every start. Write them to be idempotent: `CREATE USER IF NOT EXISTS`, then an
-  unconditional `ALTER USER`.
+  unconditional `ALTER USER`. A failing command ends the pass: later files do not run and the log says
+  `start-time bootstrap FAILED`.
+
+**Replication.** The accounts and components above are not written to the binary log, so a `read_only`
+replica gains no GTIDs of its own. Set the same `MYSQL_BACKUP_*` variables on every node. Your own SQL in
+`always.d` is logged as usual: start it with `SET SESSION sql_log_bin = 0;` when it must stay local.
+
+A `super_read_only` server refuses writes from root too, so the bootstrap skips it. A node that is
+`super_read_only` from its first start gets the accounts and components during initialization. To add them
+to an existing one, or to change the backup password, start it once with `MYSQL_SUPER_READ_ONLY=OFF` and
+`MYSQL_READ_ONLY=ON`.
+
+**Root password.** The bootstrap logs in as `root@localhost` with `MYSQL_ROOT_PASSWORD`. If the server
+refuses it (changed, expired, or generated by `MYSQL_RANDOM_ROOT_PASSWORD`, which later starts do not
+know), the bootstrap stops after one attempt and says so. Set the variable to the current password.
 
 ### TLS
 
@@ -255,8 +293,14 @@ On first start, if `/etc/mysql/ssl/server-cert.pem` does not exist, the entrypoi
 deleted right after signing. Files: `ca.pem`, `server-cert.pem`, `server-key.pem`. There is no client
 certificate.
 
+The three files are also kept in the data directory, under the names MySQL's own auto-generation uses, with
+the key readable by UID 1001 only. A new container copies them back, so an image update keeps the CA. A
+data directory that already holds all three (from `percona/percona-server` or MySQL) is served with them.
+To rotate, delete them there and recreate the container.
+
 That suits `ssl-mode=VERIFY_CA` with `ca.pem` copied to the client. For `VERIFY_IDENTITY`, mount your own
-certificate, key and CA at those three paths and the entrypoint leaves them alone.
+certificate, key and CA at those three paths and the entrypoint leaves them alone. The clients in the image
+do not verify the server unless you pass `--ssl-mode` and `--ssl-ca`.
 
 TLS 1.2 and 1.3 are on. TLS 1.2 is limited to ECDHE key exchange with AES-GCM or ChaCha20-Poly1305.
 `require_secure_transport` is off, so local clients can still connect without TLS; turn it on in your cnf
@@ -281,8 +325,8 @@ docker run -d --name db \
   lotuswebagency/mysql-percona:8.4
 ```
 
-A tmpfs for `/etc/mysql/ssl` means a new throwaway certificate on every start. Mount a volume with your own
-certificate there if clients pin it.
+A tmpfs for `/etc/mysql/ssl` is filled from the data directory on every start, so the certificate does not
+change. Mount your own certificate there to replace it.
 
 ## Benchmarks
 
@@ -320,7 +364,7 @@ and workload will differ. The numbers are not a promise.
 | OLTP training on top of MTR-only training | sysbench OLTP +5 to 10%. Untrained `select_random_points` and `select_random_ranges` +3%. TPC-C within 1% (contention-bound at scale 8). |
 | `-O3 -fno-plt -fno-semantic-interposition` | +6.5 to 11% on sysbench, +7 to 9% on a held-out set. |
 | Buffer pool at 50% of memory against the 128 MB default | On disk with durable settings: +20 to 44% reads, +63 to 200% writes. |
-| Thread pool sized to the CPU quota, under `--cpus=4` | +81 to 98% `point_select` and +9 to 15% `read_write` at 16 to 512 connections, with lower p95 than thread-per-connection. A pool sized to all visible CPUs gained about 0 to 24%. |
+| Thread pool sized to the CPU quota, under `--cpus=4`, with the pool's own oversubscribe and stall limit (the image now sets both higher) | +81 to 98% `point_select` and +9 to 15% `read_write` at 16 to 512 connections, with lower p95 than thread-per-connection. A pool sized to all visible CPUs gained about 0 to 24%. |
 | Hardening cost | The hardened 8.4 build with MTR-only PGO was level with `percona/percona-server` (within 2%). |
 
 Two choices cost speed on purpose. `_GLIBCXX_ASSERTIONS` is off, because it costs about 4%. `performance_schema`
@@ -338,7 +382,8 @@ stays on, although turning it off gains 3 to 8%, because PMM needs it.
 - **Account hygiene.** Root is `'root'@'%'` by default, as in the docker-library images. Set
   `MYSQL_ROOT_HOST=localhost` for no remote root. The healthcheck account cannot log in over TCP.
 - **Brute force.** `connection_control` is on: after 5 failed connections from an account and host,
-  further attempts are delayed, up to 30 seconds.
+  further attempts are delayed, up to 30 seconds. The delay also applies to the right password for that
+  account and host, so a client stuck on a wrong password slows its neighbors that share both.
 - **Admin port.** `admin_address` is `127.0.0.1`, port 33062, with the same TLS settings. Use it when the
   main connection pool is full.
 - **Off by choice.** `require_secure_transport` and `validate_password` are off. Enable them in your cnf.
@@ -443,6 +488,8 @@ What changes:
 - **connection_control is on.** Five failed logins in a row start delaying further attempts.
 - **TLS 1.2** offers ECDHE with AEAD ciphers only. The DHE-RSA suites are gone.
 - **Admin port** `33062` on `127.0.0.1`.
+- **Init failures are final.** A data directory whose first start did not finish is refused, see
+  [First start](#first-start).
 - **Fewer tools.** See [What is inside](#what-is-inside) for the client programs that were dropped.
 - **9.x** has no `mysql_native_password`.
 
@@ -473,10 +520,12 @@ accounts that use it must be moved to `caching_sha2_password` before the upgrade
 
 Every build runs these before it is pushed, on each series, uarch and platform that applies:
 
-- [`tests.sh`](tests.sh), 32 checks: the patch inventory, a healthy source server, the backup tools and the
+- [`tests.sh`](tests.sh), 33 checks: the patch inventory, a healthy source server, the backup tools and the
   `component_mysqlbackup` component, the backup account, the clone plugin, matching server and XtraBackup
   series, a `mysqldump` restore, full, incremental, streamed and point-in-time restores, CLONE, replication
   after a clone, and a backup from a replica.
+- [`tests/init.sh`](tests/init.sh): first start and restarts on fresh data directories: accounts, init and
+  always scripts, failures, certificates, one-time passwords, a failed-login flood and GTID stability.
 - [`tests/compat.sh`](tests/compat.sh): upgrade from a previous image's data directory, a read-only root with
   all capabilities dropped, TLS on TCP, and the sizing from memory and CPU limits, environment variables
   and the command line.

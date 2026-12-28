@@ -34,6 +34,7 @@ services:
   db:
     image: lotuswebagency/mysql-percona:8.4
     restart: unless-stopped
+    stop_grace_period: 2m   # Docker's 10 s is too short for a clean shutdown
     mem_limit: 4g        # buffer pool and redo log: 2 GB each
     cpus: 2              # thread pool size: 2
     environment:
@@ -53,6 +54,10 @@ volumes:
 
 Scripts in `/docker-entrypoint-initdb.d` (`.sh`, `.sql`, compressed `.sql`) run once on an empty data
 directory; scripts in `/docker-entrypoint-always.d` run on every start.
+
+The healthcheck fails until init scripts have finished. A first start that fails or is interrupted leaves a
+marker in the data directory, and later starts refuse it until the volume is removed or emptied
+([details](https://github.com/LotusWebAgency/docker-images-mysql-percona#first-start)).
 
 ## Tags
 
@@ -91,9 +96,10 @@ files go in `/etc/mysql/conf.d/`. All variables and defaults:
 ## Image facts
 
 - Port `3306`. User `mysql`, UID and GID 1001. Data in `/var/lib/mysql`. Built-in healthcheck.
-- Defaults: `utf8mb4`, GTID on, strict SQL mode, `skip-name-resolve`, `local_infile` off.
-- TLS 1.2 and 1.3 with an auto-generated certificate. Mount your own at `/etc/mysql/ssl/` for
-  `VERIFY_IDENTITY`.
+- Defaults: `utf8mb4`, GTID on, strict SQL mode without `ONLY_FULL_GROUP_BY`, `skip-name-resolve`,
+  `local_infile` off.
+- TLS 1.2 and 1.3 with an auto-generated certificate, kept in the data directory so the CA survives image
+  updates. Mount your own at `/etc/mysql/ssl/` for `VERIFY_IDENTITY`.
 - No X Protocol (33060) and no PMM client; run `percona/pmm-client` as a sidecar.
 
 ## Backups
