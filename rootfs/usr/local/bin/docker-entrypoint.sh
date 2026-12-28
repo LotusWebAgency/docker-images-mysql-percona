@@ -108,6 +108,19 @@ docker_temp_server_start() {
 }
 
 docker_temp_server_stop() {
+  # With MYSQL_ONETIME_PASSWORD root is already expired here and may not run
+  # SHUTDOWN, so the server gets the signal instead.
+  if [ -n "$MYSQL_ONETIME_PASSWORD" ]; then
+    local pid waited=0
+    pid="$(< "$(mysql_get_config 'pid-file' "$@")")"
+    kill -TERM "$pid" || mysql_error "Unable to shut down server."
+    while kill -0 "$pid" 2>/dev/null && ! grep -qs '^State:.*Z' "/proc/$pid/status"; do
+      [ "$waited" -lt 600 ] || mysql_error "Unable to shut down server."
+      sleep 1
+      waited=$(( waited + 1 ))
+    done
+    return
+  fi
   if ! mysqladmin --defaults-extra-file=<( _mysql_passfile ) shutdown -uroot --socket="${SOCKET}"; then
     mysql_error "Unable to shut down server."
   fi
@@ -184,6 +197,10 @@ docker_setup_env() {
   case "$MYSQL_BACKUP_USER" in
     ''|*[!A-Za-z0-9_]*) mysql_error "MYSQL_BACKUP_USER may only contain letters, digits and _ , got '$MYSQL_BACKUP_USER'" ;;
   esac
+  # The bootstrap resets this account's password and grants on every start.
+  case "$MYSQL_BACKUP_USER" in
+    root|ping) mysql_error "MYSQL_BACKUP_USER may not be '$MYSQL_BACKUP_USER', a reserved account" ;;
+  esac
   case "$MYSQL_BACKUP_HOST" in
     *[!A-Za-z0-9.:_%-]*) mysql_error "MYSQL_BACKUP_HOST is not a valid host pattern: '$MYSQL_BACKUP_HOST'" ;;
   esac
@@ -241,20 +258,12 @@ EOSQL
     GRANT ALL ON *.* TO 'root'@'localhost' WITH GRANT OPTION;
 EOSQL
 
-  # 3) healthcheck user: created here as well, so a node that starts as a
-  # super_read_only standby (the start-time bootstrap skips those) has it too.
-  local ping_block=""
-  if [ -z "${MYSQL_HEALTHCHECK_DISABLE:-}" ]; then
-    ping_block="$(_mysql_healthcheck_sql)"
-  fi
-
   docker_process_sql --dont-use-mysql-root-password --database=mysql <<-EOSQL
     SET autocommit = 1;
     SET @@SESSION.SQL_LOG_BIN=0;
 
     ${root_block_local}
     ${root_block_nonlocal}
-    ${ping_block}
 
     DROP DATABASE IF EXISTS test;
 EOSQL
@@ -291,18 +300,66 @@ _mysql_passfile() {
 }
 
 mysql_expire_root_user() {
-  if [ -n "$MYSQL_ONETIME_PASSWORD" ]; then
-    docker_process_sql --database=mysql <<-EOSQL
-      ALTER USER IF EXISTS 'root'@'localhost' PASSWORD EXPIRE;
-      ALTER USER IF EXISTS 'root'@'$(_sql_str "$MYSQL_ROOT_HOST")' PASSWORD EXPIRE;
-EOSQL
+  [ -n "$MYSQL_ONETIME_PASSWORD" ] || return 0
+  # One statement: expiring the session's own account locks it out of the next.
+  local accounts="'root'@'localhost'"
+  if [ -n "$MYSQL_ROOT_HOST" ] && [ "$MYSQL_ROOT_HOST" != 'localhost' ]; then
+    accounts+=", 'root'@'$(_sql_str "$MYSQL_ROOT_HOST")'"
   fi
+  docker_process_sql --database=mysql <<<"ALTER USER IF EXISTS ${accounts} PASSWORD EXPIRE;"
 }
 
+# ---------------------------------------------------------------------------
+# Half-initialized data directories
+# ---------------------------------------------------------------------------
+# mysql/ appears early in --initialize, so its presence says nothing about
+# whether accounts and init scripts finished. The marker does. A dot file:
+# --initialize ignores those when it checks for an empty directory.
+INIT_MARKER_NAME='.init-incomplete'
+
+mysql_check_init_marker() {
+  local dir="${DATADIR%/}" left source where
+  [ -e "$dir/$INIT_MARKER_NAME" ] || return 0
+  # Nothing but the marker: nothing was written yet, or the directory was emptied.
+  left="$(find "$dir" -mindepth 1 -maxdepth 1 ! -name "$INIT_MARKER_NAME" ! -name lost+found)"
+  if [ -z "$left" ]; then
+    DATABASE_ALREADY_EXISTS=''
+    return 0
+  fi
+  where="the volume mounted at $dir"
+  source="$(awk -v d="$dir" '$5 == d { print $4; exit }' /proc/self/mountinfo)"
+  case "$source" in
+    */volumes/*/_data) source="${source%/_data}"; where="Docker volume '${source##*/}' (mounted at $dir)" ;;
+  esac
+  mysql_error <<-EOF
+The first start on this data directory did not finish (marker $dir/$INIT_MARKER_NAME).
+    Accounts or init scripts may be missing. Find the cause in that start's log, then
+    remove ${where}, or empty it, and start again.
+    Nothing is deleted automatically. If you know the data is complete, delete the marker.
+EOF
+}
+
+# ---------------------------------------------------------------------------
+# TLS certificates
+# ---------------------------------------------------------------------------
+# mysqld reads /etc/mysql/ssl, which a new container starts empty. The generated
+# CA and server certificate are therefore also kept in the data directory, under
+# the names MySQL's own auto-generation uses, so clients that verify against
+# ca.pem keep working across image updates.
+SSL_DIR='/etc/mysql/ssl'
+SSL_CA_SUBJECT='mysql-percona auto-generated CA'
+
 mysql_generate_ssl_certs() {
-  local ssl_dir="/etc/mysql/ssl"
+  local ssl_dir="$SSL_DIR" dir="${DATADIR%/}"
   if [ -f "$ssl_dir/server-cert.pem" ]; then
     mysql_note "SSL certificates already exist, skipping generation"
+    return
+  fi
+  if [ -s "$dir/ca.pem" ] && [ -s "$dir/server-cert.pem" ] && [ -s "$dir/server-key.pem" ]; then
+    ( umask 077; cp "$dir/ca.pem" "$dir/server-cert.pem" "$dir/server-key.pem" "$ssl_dir/" ) \
+      || mysql_error "Could not copy the TLS certificates from $dir to $ssl_dir"
+    chmod 644 "$ssl_dir/ca.pem" "$ssl_dir/server-cert.pem"
+    mysql_note "TLS certificates restored from the data directory"
     return
   fi
   # A throwaway CA signs one ECDSA P-256 server certificate, and its key is
@@ -313,7 +370,7 @@ mysql_generate_ssl_certs() {
   local ca_key="$ssl_dir/ca-key.pem"
   if ! ( umask 077
          openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc -days 3650 \
-           -keyout "$ca_key" -out "$ssl_dir/ca.pem" -subj "/CN=mysql-percona auto-generated CA" 2>/dev/null &&
+           -keyout "$ca_key" -out "$ssl_dir/ca.pem" -subj "/CN=$SSL_CA_SUBJECT" 2>/dev/null &&
          openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc -days 3650 \
            -CA "$ssl_dir/ca.pem" -CAkey "$ca_key" \
            -keyout "$ssl_dir/server-key.pem" -out "$ssl_dir/server-cert.pem" \
@@ -325,6 +382,24 @@ mysql_generate_ssl_certs() {
   rm -f "$ca_key"
   chmod 644 "$ssl_dir/ca.pem" "$ssl_dir/server-cert.pem"
   mysql_note "TLS certificates generated"
+}
+
+# Only certificates generated here are copied: a mounted key stays where it is.
+# Called once the data directory is initialized (--initialize wants it empty).
+mysql_persist_ssl_certs() {
+  local dir="${DATADIR%/}" f
+  grep -qF "$SSL_CA_SUBJECT" <<<"$(openssl x509 -in "$SSL_DIR/ca.pem" -noout -subject 2>/dev/null)" || return 0
+  for f in ca.pem server-cert.pem server-key.pem; do
+    [ ! -e "$dir/$f" ] || return 0
+  done
+  for f in server-key.pem server-cert.pem ca.pem; do
+    if ! { ( umask 077; cp "$SSL_DIR/$f" "$dir/$f.tmp" ) && mv "$dir/$f.tmp" "$dir/$f"; }; then
+      mysql_warn "Could not keep $f in $dir: the next container gets a new certificate"
+      return 0
+    fi
+  done
+  chmod 644 "$dir/ca.pem" "$dir/server-cert.pem"
+  mysql_note "TLS certificates kept in the data directory"
 }
 
 # ---------------------------------------------------------------------------
@@ -487,7 +562,7 @@ mysql_render_sizing_config() {
   # options, not the command line's.
   _MYSQL_GIVEN_OPTIONS="$( { "$1" --print-defaults 2>/dev/null | tail -n +2 | tr ' ' '\n'; printf '%s\n' "${@:2}"; } )"
 
-  local bp='' inst='' redo='' limit='' handling='' pool='' from='' body=''
+  local bp='' inst='' redo='' limit='' handling='' pool='' temptable='' from='' body=''
   if [ -n "$MYSQL_INNODB_BUFFER_POOL_SIZE" ]; then
     bp="$(_mysql_bytes "$MYSQL_INNODB_BUFFER_POOL_SIZE")" \
       || mysql_error "MYSQL_INNODB_BUFFER_POOL_SIZE must be a size like 4G, 512M or bytes, got '$MYSQL_INNODB_BUFFER_POOL_SIZE'"
@@ -532,6 +607,20 @@ mysql_render_sizing_config() {
     fi
   fi
 
+  # 8.4 takes temptable_max_ram as 3% of the host's RAM (1G to 4G), whatever the
+  # container's limit. Same share of the limit instead; 9.x has a fixed 1G.
+  case "$MYSQL_SERVER_VERSION" in
+    8.4.*)
+      limit="$(_mysql_memory_limit)"
+      if [ -n "$limit" ] && ! _mysql_option_set temptable_max_ram; then
+        temptable=$(( limit * 3 / 100 ))
+        [ "$temptable" -ge $(( 128 << 20 )) ] || temptable=$(( 128 << 20 ))
+        [ "$temptable" -le $(( 4 << 30 )) ] || temptable=$(( 4 << 30 ))
+        [ -n "$from" ] || from="$(( limit >> 20 ))M memory limit"
+      fi
+      ;;
+  esac
+
   [ -n "$handling" ] || handling="$(_mysql_option_value thread_handling)"
   if [ "$handling" = pool-of-threads ] && [ -z "$pool" ] && ! _mysql_option_set thread_pool_size; then
     pool="$(_mysql_cpu_limit)"
@@ -543,6 +632,7 @@ mysql_render_sizing_config() {
   [ -z "$redo" ]     || body+="innodb_redo_log_capacity = ${redo}"$'\n'
   [ -z "$MYSQL_THREAD_HANDLING" ] || body+="thread_handling = ${handling}"$'\n'
   [ -z "$pool" ]     || body+="thread_pool_size = ${pool}"$'\n'
+  [ -z "$temptable" ] || body+="temptable_max_ram = ${temptable}"$'\n'
   [ -n "$body" ] || return 0
 
   if [ ! -w "$ENV_CONFIG_DIR" ]; then
@@ -614,28 +704,30 @@ mysql_ensure_healthcheck_user() {
   { echo 'SET @@SESSION.SQL_LOG_BIN=0;'; _mysql_healthcheck_sql; } | docker_process_sql --database=mysql
 }
 
+# usage: mysql_ensure_component NAME WHAT
+mysql_ensure_component() {
+  local have
+  have="$(mysql_query_value "SELECT COUNT(*) FROM mysql.component WHERE component_urn='file://$1'" 2>/dev/null || echo 0)"
+  [ "$have" = '0' ] || return 0
+  mysql_note "Installing $1 ($2)"
+  docker_process_sql --database=mysql <<<"SET @@SESSION.SQL_LOG_BIN=0; INSTALL COMPONENT 'file://$1';"
+}
+
 # XtraBackup ships in this image, so the server side it needs is set up here
 # rather than left to whoever runs the backup: the mysqlbackup component that
 # --page-tracking reads, and an account with the privileges a backup actually
 # takes (the documented list is incomplete — page tracking also needs SELECT on
 # mysql.component and SYSTEM_VARIABLES_ADMIN to set mysqlbackup.backupid, and
 # --safe-slave-backup needs REPLICATION_SLAVE_ADMIN).
+# Nothing here is written to the binary log: every node keeps its own account,
+# and a replica that wrote it would gain GTIDs its source never had.
 mysql_ensure_backup_support() {
-  local have
-  have="$(mysql_query_value "SELECT COUNT(*) FROM mysql.component WHERE component_urn='file://component_mysqlbackup'" 2>/dev/null || echo 0)"
-  if [ "$have" = '0' ]; then
-    mysql_note "Installing component_mysqlbackup (page-tracking incrementals)"
-    docker_process_sql --database=mysql <<<"INSTALL COMPONENT 'file://component_mysqlbackup';"
-  fi
+  mysql_ensure_component component_mysqlbackup 'page-tracking incrementals' || return 1
 
   # 9.x replaces the connection_control plugin (8.4 loads it from its cnf) with
   # a component, which only INSTALL COMPONENT loads.
   if [ -e /usr/lib/mysql/plugin/component_connection_control.so ]; then
-    have="$(mysql_query_value "SELECT COUNT(*) FROM mysql.component WHERE component_urn='file://component_connection_control'" 2>/dev/null || echo 0)"
-    if [ "$have" = '0' ]; then
-      mysql_note "Installing component_connection_control (failed-login throttling)"
-      docker_process_sql --database=mysql <<<"INSTALL COMPONENT 'file://component_connection_control';"
-    fi
+    mysql_ensure_component component_connection_control 'failed-login throttling' || return 1
   fi
 
   [ -n "${MYSQL_BACKUP_PASSWORD:-}" ] || return 0
@@ -649,7 +741,8 @@ mysql_ensure_backup_support() {
   local host
   for host in localhost 127.0.0.1 $MYSQL_BACKUP_HOST; do
     mysql_note "Ensuring backup user '${MYSQL_BACKUP_USER}'@'${host}'"
-    docker_process_sql --database=mysql <<-EOSQL
+    docker_process_sql --database=mysql <<-EOSQL || return 1
+      SET @@SESSION.SQL_LOG_BIN=0;
       CREATE USER IF NOT EXISTS '${MYSQL_BACKUP_USER}'@'${host}' IDENTIFIED BY '${pass}';
       ALTER USER '${MYSQL_BACKUP_USER}'@'${host}' IDENTIFIED BY '${pass}';
       GRANT BACKUP_ADMIN, PROCESS, RELOAD, LOCK TABLES, REPLICATION CLIENT,
@@ -662,28 +755,39 @@ EOSQL
   done
 }
 
+# usage: mysql_query_value SQL [mysql options...]
 mysql_query_value() {
-  docker_process_sql --database=mysql --batch --skip-column-names <<<"$1"
+  docker_process_sql --database=mysql --batch --skip-column-names "${@:2}" <<<"$1"
 }
 
 mysql_bootstrap_on_start() {
-  local timeout="${MYSQL_ALWAYS_TIMEOUT:-900}" waited=0 err=''
+  local timeout="${MYSQL_ALWAYS_TIMEOUT:-900}" err='' rc=0
+  local deadline=$(( SECONDS + timeout ))
 
-  while ! err="$(mysql_query_value 'SELECT 1' 2>&1 >/dev/null)"; do
-    if [ "$waited" -ge "$timeout" ]; then
+  while ! err="$(mysql_query_value 'SELECT 1' --connect-timeout=10 2>&1)"; do
+    # Access denied or an expired password: retrying cannot help, and repeated
+    # failures would throttle every later root login.
+    # A non-interactive client reports an expired password on stdout, with no code.
+    case "$err" in
+      *'ERROR 1045 '*|*'ERROR 1820 '*|*'ERROR 1862 '*|*'--connect-expired-password'*)
+        local report=mysql_warn files=( "$ALWAYS_DIR"/* )
+        [ -z "${MYSQL_BACKUP_PASSWORD:-}" ] && [ "${#files[@]}" -eq 0 ] || report=mysql_err
+        "$report" "start-time bootstrap stopped: the server does not accept MYSQL_ROOT_PASSWORD for root@localhost (changed, expired or generated at first start). ${ALWAYS_DIR} and the backup account were NOT applied; set the variable to the current password to resume. ${err}"
+        return 1
+        ;;
+    esac
+    if [ "$SECONDS" -ge "$deadline" ]; then
       mysql_err "start-time bootstrap: could not connect as root within ${timeout}s — ${ALWAYS_DIR} NOT applied. Last error: ${err}"
       return 1
     fi
     sleep 2
-    waited=$(( waited + 2 ))
   done
 
   # super_read_only blocks root as well, which is the point of it on a standby:
-  # its accounts and grants arrive over replication (or came with the CLONE),
-  # they are not applied locally. read_only alone does not block root, so it is
+  # nothing is applied locally. read_only alone does not block root, so it is
   # not a reason to skip.
   if [ "$(mysql_query_value 'SELECT @@global.super_read_only' 2>/dev/null || echo 0)" = '1' ]; then
-    mysql_note "start-time bootstrap: server is super_read_only, skipping (writes replicate from the primary)"
+    mysql_note "start-time bootstrap: server is super_read_only, skipping"
     return 0
   fi
 
@@ -699,8 +803,14 @@ mysql_bootstrap_on_start() {
     return 1
   fi
 
-  if ! docker_process_always_files; then
-    mysql_err "start-time bootstrap FAILED — the server is up but ${ALWAYS_DIR} was not fully applied"
+  # A subshell that is not part of an if/|| list, so errexit holds inside it and
+  # a failing statement or file cannot be reported as success.
+  set +e
+  ( set -e; docker_process_always_files )
+  rc=$?
+  set -e
+  if [ "$rc" -ne 0 ]; then
+    mysql_err "start-time bootstrap FAILED — the server is up but ${ALWAYS_DIR} was not fully applied (stopped at the first failing file)"
     return 1
   fi
 
@@ -729,14 +839,17 @@ _main() {
   fi
 
   if [ "$1" = 'mysqld' ] && ! _mysql_want_help "$@"; then
-    mysql_note "Entrypoint script for MySQL Server ${MYSQL_VERSION} started."
+    declare -g MYSQL_SERVER_VERSION
+    MYSQL_SERVER_VERSION="$("$1" --no-defaults --version | sed -n 's/.* Ver \([^ ]*\).*/\1/p')"
+    mysql_note "Entrypoint script for MySQL Server ${MYSQL_SERVER_VERSION} started."
 
     mysql_render_env_config
     mysql_render_sizing_config "$@"
-    mysql_generate_ssl_certs
     mysql_check_config "$@"
     docker_setup_env "$@"
     docker_create_db_directories "$@"
+    mysql_check_init_marker
+    mysql_generate_ssl_certs
 
     # Note: gosu is not installed in this image.
     # The container runs as USER mysql (see Dockerfile), so this block
@@ -750,6 +863,11 @@ _main() {
       docker_verify_minimum_env
       ls /docker-entrypoint-initdb.d/ > /dev/null
 
+      # Not on a directory --initialize is about to refuse: those files are
+      # someone's, and the marker's message would say to remove them.
+      if [ -z "$(find "${DATADIR%/}" -mindepth 1 -maxdepth 1 ! -name '.*' ! -name lost+found)" ]; then
+        : > "${DATADIR%/}/$INIT_MARKER_NAME"
+      fi
       docker_init_database_dir "$@"
 
       mysql_note "Starting temporary server"
@@ -760,11 +878,22 @@ _main() {
       docker_setup_db
       docker_process_init_files /docker-entrypoint-initdb.d/*
 
+      # An init script may have made this server read-only; it is about to stop.
+      docker_process_sql --database=mysql <<<"SET GLOBAL super_read_only = OFF; SET GLOBAL read_only = OFF;"
+      # The healthcheck account comes last: without it the healthcheck fails for
+      # as long as init scripts run. Created here, with the components and the
+      # backup account, so that a node which starts super_read_only has them.
+      if [ -z "${MYSQL_HEALTHCHECK_DISABLE:-}" ]; then
+        mysql_ensure_healthcheck_user || mysql_error "Could not create the 'ping' healthcheck user"
+      fi
+      mysql_ensure_backup_support || mysql_error "Could not set up backup support"
+
       mysql_expire_root_user
 
       mysql_note "Stopping temporary server"
-      docker_temp_server_stop
+      docker_temp_server_stop "$@"
       mysql_note "Temporary server stopped"
+      rm -f "${DATADIR%/}/$INIT_MARKER_NAME"
 
       echo
       mysql_note "MySQL init process done. Ready for start up."
@@ -772,6 +901,8 @@ _main() {
     else
       mysql_socket_fix
     fi
+
+    mysql_persist_ssl_certs
 
     # Backgrounded: waits for the server this exec is about to become, then
     # applies the start-time bootstrap. mysqld stays PID 1 and is not delayed.
