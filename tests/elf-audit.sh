@@ -20,7 +20,7 @@ c="$(docker create --label claude.adhoc=1 "$IMAGE")"
 for p in /usr/bin /usr/lib/mysql /usr/lib/xtrabackup /usr/lib/private; do
     mkdir -p "$D$(dirname "$p")"; docker cp -q "$c:$p" "$D$(dirname "$p")/" 2>/dev/null
 done
-docker rm "$c" >/dev/null
+docker rm -v "$c" >/dev/null
 # Files from Wolfi packages are reported, not failed: their flags are Wolfi's.
 docker run --rm --init --label claude.adhoc=1 --network none --entrypoint sh "$IMAGE" \
     -c 'apk info -q -L $(apk info -q) 2>/dev/null' | grep -v ' contains:' | sed 's|^|/|' | sort -u > "$D.apk"
