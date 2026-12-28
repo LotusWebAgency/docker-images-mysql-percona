@@ -2,7 +2,7 @@
 # Percona Server for MySQL and Percona XtraBackup compiled from source on Wolfi.
 # Building from source is what keeps the runtime small: the Debian packages
 # hard-depend on curl, gnupg, perl, systemd, a telemetry agent and -dev headers.
-ARG BASE_IMAGE=cgr.dev/chainguard/wolfi-base:latest@sha256:a3d83c66a74e1b56efd55040a69a92e1f7b6d23176636e404379be291b7902f2
+ARG BASE_IMAGE=cgr.dev/chainguard/wolfi-base:latest@sha256:0832f44406b8c9adac5783a829e2cae1daa7a7f32f56e61135f13151995385fc
 
 # SERIES picks patches/<series>/{common,server,xtrabackup}/ and the config/<series>/
 # overlay; the versions must belong to it.

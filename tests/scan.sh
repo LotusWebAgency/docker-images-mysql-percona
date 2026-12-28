@@ -11,7 +11,7 @@ for img in "$@"; do
     docker save "$img" -o "$D/img.tar" || exit 1
     docker run --rm --init --label claude.adhoc=1 --network host -v "$D/img.tar:/img.tar:ro" \
         -v trivy-cache:/root/.cache/trivy --entrypoint sh \
-        cgr.dev/chainguard/wolfi-base:latest@sha256:a3d83c66a74e1b56efd55040a69a92e1f7b6d23176636e404379be291b7902f2 -c '
+        cgr.dev/chainguard/wolfi-base:latest@sha256:0832f44406b8c9adac5783a829e2cae1daa7a7f32f56e61135f13151995385fc -c '
         apk add -q --no-cache trivy jq >/dev/null 2>&1 || exit 1
         trivy image -q --input /img.tar --scanners vuln --severity HIGH,CRITICAL --format json -o /tmp/r.json || exit 1
         # A report without a single scanned target says nothing.
