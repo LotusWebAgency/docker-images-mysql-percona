@@ -34,8 +34,12 @@ jobs:
         run: |
           cutoff="$(date -u -d '21 days ago' +%Y-%m-%dT%H:%M:%SZ)"
           path="/orgs/$OWNER/packages/container/${PACKAGE//\//%2F}/versions"
-          ids="$(gh api --paginate "$path" --jq ".[] | select(.updated_at < \"$cutoff\") | .id")" || {
-            echo "no package $PACKAGE yet"; exit 0; }
+          # Only a package that does not exist yet is fine to skip.
+          if ! ids="$(gh api --paginate "$path" --jq ".[] | select(.updated_at < \"$cutoff\") | .id" 2>"$RUNNER_TEMP/list.err")"; then
+            if grep -q 'Package not found\. (HTTP 404)' "$RUNNER_TEMP/list.err"; then echo "no package $PACKAGE yet"; exit 0; fi
+            cat "$RUNNER_TEMP/list.err" >&2
+            exit 1
+          fi
           n=0
           for id in $ids; do gh api -X DELETE "$path/$id" >/dev/null; n=$((n + 1)); done
           echo "$PACKAGE: deleted $n versions last updated before $cutoff"
