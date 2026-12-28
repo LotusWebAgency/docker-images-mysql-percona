@@ -110,6 +110,9 @@ check "sourced init script reaches the server with and without the entrypoint's 
 if healthcheck main >/dev/null 2>&1; then fail "healthcheck passes while init scripts run"; else pass "healthcheck fails while init scripts run"; fi
 sleep 20
 check "container is not healthy while init scripts run" test "$(health main)" != healthy
+# The temporary server can answer the healthcheck before init has ended.
+q main "CREATE USER 'ping'@'localhost' IDENTIFIED WITH auth_socket AS 'mysql';"
+if healthcheck main >/dev/null 2>&1; then fail "healthcheck passes once the account exists, during init"; else pass "nor once the healthcheck account exists"; fi
 docker exec "${RUN_ID}-main" touch /tmp/release
 if ! wait_bootstrap main; then fail "first start did not finish"; fi
 check "executed and compressed init files ran" test "$(q main 'SELECT GROUP_CONCAT(v ORDER BY v) FROM my_db.seeded')" = "array,executed,sourced,sql"

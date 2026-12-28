@@ -297,8 +297,9 @@ VOLUME ["/var/lib/mysql"]
 # ER_ACCESS_DENIED. 'ping'@'localhost' authenticates by the socket's OS user
 # (auth_socket), which ignores the password; 'pong' is only for a
 # super_read_only standby whose datadir still has the older password account.
+# The marker: the temporary init server answers for a moment before it stops.
 HEALTHCHECK --start-interval=15s --interval=10s --timeout=3s --start-period=60s --retries=3 \
-    CMD MYSQL_PWD=pong mysql --protocol=socket --user=ping --connect-timeout=1 \
+    CMD test ! -e /var/lib/mysql/.init-incomplete && MYSQL_PWD=pong mysql --protocol=socket --user=ping --connect-timeout=1 \
         --batch --skip-column-names --execute='SELECT 1' >/dev/null 2>&1
 
 # Numeric, so Kubernetes runAsNonRoot can verify it without a runAsUser.
