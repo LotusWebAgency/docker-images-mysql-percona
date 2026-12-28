@@ -271,8 +271,8 @@ failure is logged at `[ERROR]` and does not stop `mysqld`.
   `mysql.component`.
 - **Always files.** `/docker-entrypoint-always.d/*` (`.sh`, `.sql`, and the compressed `.sql` forms) run in
   name order on every start. Write them to be idempotent: `CREATE USER IF NOT EXISTS`, then an
-  unconditional `ALTER USER`. A failing command ends the pass: later files do not run and the log says
-  `start-time bootstrap FAILED`.
+  unconditional `ALTER USER`. A failing command ends its file. The other files still run, the log names
+  each failed file and says `start-time bootstrap FAILED`, and the server stays up.
 
 **Replication.** The accounts and components above are not written to the binary log, so a `read_only`
 replica gains no GTIDs of its own. Set the same `MYSQL_BACKUP_*` variables on every node. Your own SQL in

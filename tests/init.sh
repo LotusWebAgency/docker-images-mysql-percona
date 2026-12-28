@@ -309,6 +309,11 @@ run always -e MYSQL_ROOT_PASSWORD="$ROOT_PW" -v "$D/always:/docker-entrypoint-al
 check "reported as a failed bootstrap" wait_for 120 logged always 'start-time bootstrap FAILED'
 if logged always 'start-time bootstrap complete'; then fail "also reported as complete"; else pass "not reported as complete"; fi
 check "server stays up and healthy" wait_healthy always
+for f in 10-bad.sh 30-bad.sql; do
+    check "$f is named" logged always "/docker-entrypoint-always.d/$f failed"
+done
+check "later files still run, with the variables of earlier ones" \
+    test "$(q always "SELECT GROUP_CONCAT(schema_name ORDER BY schema_name) FROM information_schema.schemata WHERE schema_name LIKE 'after%'")" = "after_all,after_seen"
 remove always
 
 step "Generated, one-time root password"

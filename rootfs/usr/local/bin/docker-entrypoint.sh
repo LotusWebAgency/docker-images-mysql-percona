@@ -730,27 +730,55 @@ mysql_render_sizing_config() {
 
 ALWAYS_DIR='/docker-entrypoint-always.d'
 
+docker_process_always_file() {
+  local f="$1"
+  case "$f" in
+    *.sh)
+      if [ -x "$f" ]; then
+        mysql_note "$0: running $f"; "$f"
+      else
+        mysql_note "$0: sourcing $f"
+        # shellcheck source=/dev/null
+        . "$f"
+      fi
+      ;;
+    *.sql)     mysql_note "$0: running $f"; docker_process_sql --database=mysql < "$f" ;;
+    *.sql.bz2) mysql_note "$0: running $f"; bunzip2 -c "$f" | docker_process_sql --database=mysql ;;
+    *.sql.gz)  mysql_note "$0: running $f"; gunzip  -c "$f" | docker_process_sql --database=mysql ;;
+    *.sql.xz)  mysql_note "$0: running $f"; xzcat      "$f" | docker_process_sql --database=mysql ;;
+    *.sql.zst) mysql_note "$0: running $f"; zstd  -dc  "$f" | docker_process_sql --database=mysql ;;
+    *)         mysql_warn "$0: ignoring $f" ;;
+  esac
+}
+
+mysql_always_failed() {
+  mysql_err "start-time bootstrap: $ALWAYS_FILE failed (exit status $1)"
+  declare -g ALWAYS_FAILED=1
+}
+
+# A failed command ends its file there, with that shell. The files after it run
+# from the EXIT trap, so sourced files keep sharing one shell.
+mysql_always_exited() {
+  local rc=$?
+  [ "$rc" -eq 0 ] || mysql_always_failed "$rc"
+  ( set -e; docker_process_always_files "${ALWAYS_REST[@]}" )
+  exit $?
+}
+
+# usage: docker_process_always_files FILE... (in a subshell, errexit on)
 docker_process_always_files() {
-  local f
-  for f in "$ALWAYS_DIR"/*; do
-    case "$f" in
-      *.sh)
-        if [ -x "$f" ]; then
-          mysql_note "$0: running $f"; "$f"
-        else
-          mysql_note "$0: sourcing $f"
-          # shellcheck source=/dev/null
-          . "$f"
-        fi
-        ;;
-      *.sql)     mysql_note "$0: running $f"; docker_process_sql --database=mysql < "$f" ;;
-      *.sql.bz2) mysql_note "$0: running $f"; bunzip2 -c "$f" | docker_process_sql --database=mysql ;;
-      *.sql.gz)  mysql_note "$0: running $f"; gunzip  -c "$f" | docker_process_sql --database=mysql ;;
-      *.sql.xz)  mysql_note "$0: running $f"; xzcat      "$f" | docker_process_sql --database=mysql ;;
-      *.sql.zst) mysql_note "$0: running $f"; zstd  -dc  "$f" | docker_process_sql --database=mysql ;;
-      *)         mysql_warn "$0: ignoring $f" ;;
-    esac
+  local rc
+  while [ "$#" -gt 0 ]; do
+    declare -g ALWAYS_FILE="$1"; shift
+    declare -ga ALWAYS_REST=( "$@" )
+    trap mysql_always_exited EXIT
+    docker_process_always_file "$ALWAYS_FILE"
+    rc=$?  # non-zero here only when the file turned errexit off
+    set -e
+    [ "$rc" -eq 0 ] || mysql_always_failed "$rc"
   done
+  trap - EXIT
+  [ -z "${ALWAYS_FAILED:-}" ]
 }
 
 # The healthcheck account authenticates by the OS user on the other end of the
@@ -875,11 +903,11 @@ mysql_bootstrap_on_start() {
   # A subshell that is not part of an if/|| list, so errexit holds inside it and
   # a failing statement or file cannot be reported as success.
   set +e
-  ( set -e; docker_process_always_files )
+  ( set -e; docker_process_always_files "$ALWAYS_DIR"/* )
   rc=$?
   set -e
   if [ "$rc" -ne 0 ]; then
-    mysql_err "start-time bootstrap FAILED — the server is up but ${ALWAYS_DIR} was not fully applied (stopped at the first failing file)"
+    mysql_err "start-time bootstrap FAILED — the server is up but ${ALWAYS_DIR} was not fully applied"
     return 1
   fi
 
