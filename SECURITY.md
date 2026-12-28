@@ -48,7 +48,7 @@ reach Docker Hub; pull requests from this repository and `develop` push build st
 ## Verifying what you pulled
 
 Published digests carry an SBOM, SLSA provenance (`mode=max`) and a keyless Cosign signature. The build
-verifies its own signature before it finishes.
+verifies its own signature before it moves any tag to the image, and never moves a tag back to an older run's image.
 
 ```sh
 cosign verify \
