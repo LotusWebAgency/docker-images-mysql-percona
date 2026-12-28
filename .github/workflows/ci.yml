@@ -322,6 +322,8 @@ jobs:
         run: ./tests.sh
       - name: Upgrade, read-only root, sizing (tests/compat.sh)
         run: tests/compat.sh
+      - name: First start and start-time behavior (tests/init.sh)
+        run: tests/init.sh
       - name: ELF hardening (tests/elf-audit.sh)
         run: tests/elf-audit.sh "$IMAGE"
       - name: x86-64-v3 gate (tests/uarch.sh)
