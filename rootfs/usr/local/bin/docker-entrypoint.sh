@@ -53,6 +53,12 @@ docker_process_init_files() {
   echo
   local f
   for f; do
+    # Set by _main on a first start. Again for every file: a sourced one may
+    # have left a trap of its own behind.
+    if [ "${INIT_FILE+set}" ]; then
+      INIT_FILE="$f"
+      trap mysql_init_exited EXIT
+    fi
     case "$f" in
       *.sh)
         if [ -x "$f" ]; then
@@ -72,6 +78,15 @@ docker_process_init_files() {
     esac
     echo
   done
+}
+
+# A sourced init script shares the entrypoint's shell, so its `exit`, even
+# `exit 0`, would end the first start without a word.
+mysql_init_exited() {
+  local rc=$?
+  mysql_err "The first start did not finish: it stopped at ${INIT_FILE} (exit status $rc)."
+  [ "$rc" -ne 0 ] || rc=1
+  exit "$rc"
 }
 
 _verboseHelpArgs=( --verbose --help --log-bin-index="$(mktemp -u)" )
@@ -930,7 +945,10 @@ _main() {
 
       mysql_socket_fix
       docker_setup_db
+      declare -g INIT_FILE=''
       docker_process_init_files /docker-entrypoint-initdb.d/*
+      trap - EXIT
+      unset INIT_FILE
 
       # An init script may have made this server read-only; it is about to stop.
       docker_process_sql --database=mysql <<<"SET GLOBAL super_read_only = OFF; SET GLOBAL read_only = OFF;"

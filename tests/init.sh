@@ -5,9 +5,9 @@
 #   IMAGE=<ref> tests/init.sh
 #
 # Accounts from the environment, init scripts (success and failure), the
-# healthcheck during init, certificates across container replacement, the
-# start-time bootstrap, generated and one-time passwords, a failed-login flood
-# and GTID stability on a read-only restart.
+# healthcheck during init, certificates across container replacement and ones
+# the image must not use, the start-time bootstrap, generated and one-time
+# passwords, a failed-login flood and GTID stability on a read-only restart.
 set -uo pipefail
 
 IMAGE="${IMAGE:?set IMAGE to the image under test}"
@@ -80,7 +80,7 @@ remote() {
 
 docker network create "$NET" >/dev/null
 chmod 755 "$D"
-mkdir "$D/secrets" "$D/initdb" "$D/badinit" "$D/always"
+mkdir "$D/secrets" "$D/initdb" "$D/badinit" "$D/exitinit" "$D/always"
 printf '%s\n' "$APP_PW" > "$D/secrets/app"
 printf 'app' > "$D/secrets/user"
 # Sourced: the entrypoint's functions, and a client that relies on the default socket.
@@ -97,8 +97,15 @@ MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql --socket=/var/run/mysqld/mysqld.sock -uro
 EOF
 printf "INSERT INTO seeded VALUES ('sql');\n" | gzip > "$D/initdb/30-data.sql.gz"
 printf 'CREATE DATABASE half; SELECT * FROM no_such.table;\n' > "$D/badinit/10-bad.sql"
-# A failing command followed by a successful one.
+printf 'exit 0\n' > "$D/exitinit/10-exit.sh"
+# Sourced files share one shell, past a failing file too. 10-bad.sh: a failing
+# command followed by a successful one.
+printf 'tag=seen\n' > "$D/always/05-vars.sh"
 printf 'false\ntrue\n' > "$D/always/10-bad.sh"
+# shellcheck disable=SC2016 # expanded when the file is sourced
+printf 'docker_process_sql <<<"CREATE DATABASE IF NOT EXISTS after_${tag:-lost}"\n' > "$D/always/20-after.sh"
+printf 'SELECT * FROM no_such.table;\n' > "$D/always/30-bad.sql"
+printf 'CREATE DATABASE IF NOT EXISTS after_all;\n' > "$D/always/40-last.sql"
 chmod -R a+rX "$D"; chmod +x "$D/initdb/20-exec.sh"
 
 step "First start: accounts from the environment and init scripts"
@@ -276,6 +283,12 @@ check "a directory with other files is refused by --initialize" wait_for 60 exit
 check "and is not marked" docker run --rm --network none --label claude.adhoc=1 \
     -v "${RUN_ID}-foreign-data:/var/lib/mysql" --entrypoint sh "$IMAGE" -c 'test ! -e /var/lib/mysql/.init-incomplete'
 remove foreign
+
+run exit0 -e MYSQL_ROOT_PASSWORD="$ROOT_PW" -v "$D/exitinit:/docker-entrypoint-initdb.d:ro"
+check "a sourced 'exit 0' ends the first start" wait_for 120 exited exit0
+check "with a non-zero status" test "$(exit_code exit0)" != 0
+check "naming the script" logged exit0 'did not finish: it stopped at /docker-entrypoint-initdb.d/10-exit.sh'
+remove exit0
 
 step "Standby initialized super_read_only"
 run standby -e MYSQL_ROOT_PASSWORD="$ROOT_PW" -e MYSQL_BACKUP_PASSWORD="$BKP_PW" -e MYSQL_SUPER_READ_ONLY=ON

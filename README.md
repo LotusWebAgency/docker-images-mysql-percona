@@ -149,16 +149,16 @@ see [Start-time bootstrap](#start-time-bootstrap).
 
 ### First start
 
-The healthcheck fails until the init scripts have finished and the real server is up, because the `ping`
-account is created last. With long init scripts, raise the healthcheck's start period, and do not let an
-orchestrator replace the container for being unhealthy. The temporary init server listens on the socket
-only, so a healthcheck of your own should connect over TCP (`-h127.0.0.1`): over the socket,
-`mysqladmin ping` succeeds while the scripts still run.
+The healthcheck fails until the init scripts have finished and the real server is up: the `ping` account
+is created last, and the check requires the first-start marker to be gone. With long init scripts, raise
+the healthcheck's start period, and do not let an orchestrator replace the container for being unhealthy.
+The temporary init server listens on the socket only, so a healthcheck of your own should connect over
+TCP (`-h127.0.0.1`): over the socket, `mysqladmin ping` succeeds while the scripts still run.
 
-If the first start fails or is interrupted, the marker `/var/lib/mysql/.init-incomplete` stays and every
-later start exits with a message naming the volume, because accounts or scripts may be missing. Fix the
-cause, remove or empty the volume, and start again. Nothing is deleted automatically. If you know the data
-is complete, delete the marker.
+If the first start fails or is interrupted (an `exit` in a sourced init script counts), the marker
+`/var/lib/mysql/.init-incomplete` stays and every later start exits with a message naming the volume,
+because accounts or scripts may be missing. Fix the cause, remove or empty the volume, and start again.
+Nothing is deleted automatically. If you know the data is complete, delete the marker.
 
 ### Stopping
 
