@@ -16,9 +16,11 @@ name: ci
 # fresh on every run.
 #
 # pull_request: amd64 baseline of every series, tested, never pushed.
+# Otherwise `image` pushes by digest first and tests that digest.
 # develop: both architectures and microarchitectures, pushed to GHCR dev.
-# main and the schedule: the same into GHCR release, then signed and copied to
-# Docker Hub.
+# main and the schedule: the same into GHCR release, then copied to Docker Hub
+# by digest, signed and verified there, and only then tagged
+# (ci/promote-image.sh).
 #
 # A change that only touches docs (plan's `changes` step) builds nothing: every
 # job below `plan` is skipped, the required `gate` still resolves, and a main
@@ -51,6 +53,8 @@ env:
   HUB_REPO: docker.io/lotuswebagency/mysql-percona
   BUILDKIT_IMAGE: docker.io/moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
   COSIGN_VERSION: v3.1.7
+  # The syft scanner behind the SBOM attestation (the shared build workflow's pin).
+  SBOM_GENERATOR: docker.io/docker/buildkit-syft-scanner:1.13.0@sha256:a190379321cf51fba8c284a1834555b55e7bf58d577d574db23370461defc430
   # Fork PRs get a read-only token: they reuse stages, and fail on a missing one.
   PUSH: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && '1' || '0' }}
   FORCE: ${{ inputs.rebuild && '1' || '0' }}
@@ -107,6 +111,7 @@ jobs:
       - name: Preflight
         run: |
           shellcheck -S warning tests.sh tests/*.sh ci/*.sh build/pgo-*.sh rootfs/usr/local/bin/*.sh
+          python3 -m unittest discover -s ci -p 'test_*.py'
           python3 tests/patches.py check
           docker buildx build --check .
       - name: Matrix
@@ -288,16 +293,37 @@ jobs:
               --label "org.opencontainers.image.revision=$GITHUB_SHA"
             echo "EOF"
           } >> "$GITHUB_ENV"
+      # What is tested is what is published: outside pull requests the image is
+      # pushed by digest first (with provenance and SBOM, still untagged) and
+      # the tests run against that digest, pulled back.
       - name: Build
         run: |
           mapfile -t args <<< "$BUILD_ARGS"
-          RETRY_KIND=registry,apk ci/retry.sh docker buildx build --progress=plain "${args[@]}" --load -t "$IMAGE" .
+          # The label is the series pin; ci/image-version.sh holds the image to it.
+          pin="$(python3 -c 'import json,sys; print(json.load(open("patches/series.json"))[sys.argv[1]]["percona-server"])' "$SERIES")"
+          args+=(--label "org.opencontainers.image.version=$pin")
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            RETRY_KIND=registry,apk ci/retry.sh docker buildx build --progress=plain "${args[@]}" --load -t "$IMAGE" .
+          else
+            # Each attempt drops meta.json first: the digest read is the pushed one.
+            RETRY_KIND=registry,apk ci/retry.sh bash -c 'rm -f "$1"; shift; exec "$@"' retry-build "$RUNNER_TEMP/meta.json" \
+              docker buildx build --progress=plain "${args[@]}" \
+              --provenance=mode=max --sbom="generator=$SBOM_GENERATOR" --metadata-file "$RUNNER_TEMP/meta.json" \
+              --output "type=image,name=$TARGET_REPO,push-by-digest=true,name-canonical=true,push=true,oci-mediatypes=true" .
+            digest="$(jq -er '."containerimage.digest"' "$RUNNER_TEMP/meta.json")"
+            ci/await-digest.sh "$TARGET_REPO@$digest" "$digest"
+            ci/retry.sh docker pull --quiet "$TARGET_REPO@$digest"
+            docker tag "$TARGET_REPO@$digest" "$IMAGE"
+            echo "DIGEST=$digest" >> "$GITHUB_ENV"
+          fi
           version="$(ci/image-version.sh "$IMAGE" "$SERIES")"
           echo "VERSION=$version" >> "$GITHUB_ENV"
       - name: Backup and restore (tests.sh)
         run: ./tests.sh
       - name: Upgrade, read-only root, sizing (tests/compat.sh)
         run: tests/compat.sh
+      - name: First start and start-time behavior (tests/init.sh)
+        run: tests/init.sh
       - name: ELF hardening (tests/elf-audit.sh)
         run: tests/elf-audit.sh "$IMAGE"
       - name: x86-64-v3 gate (tests/uarch.sh)
@@ -312,19 +338,11 @@ jobs:
           QEMU="$QEMU" tests/uarch.sh "$IMAGE" "$UARCH"
       - name: Trivy (tests/scan.sh)
         run: tests/scan.sh "$IMAGE"
-      # The tested image's layers are in the builder: this rebuild is cache hits
-      # plus the SBOM and provenance.
-      - name: Push by digest
+      - name: Record the tested digest
         if: ${{ github.event_name != 'pull_request' }}
         run: |
-          mapfile -t args <<< "$BUILD_ARGS"
-          RETRY_KIND=registry ci/retry.sh docker buildx build --progress=plain "${args[@]}" \
-            --label "org.opencontainers.image.version=$VERSION" \
-            --provenance=mode=max --sbom=true --metadata-file "$RUNNER_TEMP/meta.json" \
-            --output "type=image,name=$TARGET_REPO,push-by-digest=true,name-canonical=true,push=true,oci-mediatypes=true" .
           mkdir -p "$RUNNER_TEMP/digest"
-          printf '%s %s\n' "$(jq -r '."containerimage.digest"' "$RUNNER_TEMP/meta.json")" "$VERSION" \
-            > "$RUNNER_TEMP/digest/${{ matrix.arch }}"
+          printf '%s %s\n' "$DIGEST" "$VERSION" > "$RUNNER_TEMP/digest/${{ matrix.arch }}"
       - if: ${{ github.event_name != 'pull_request' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -367,11 +385,16 @@ jobs:
           suffix=""; [ "${{ matrix.uarch }}" = baseline ] || suffix="-${{ matrix.uarch }}"
           tag="$TARGET_REPO:${versions}${suffix}-${GITHUB_SHA::12}"
           # shellcheck disable=SC2046
-          docker buildx imagetools create -t "$tag" $(cut -d' ' -f1 "$RUNNER_TEMP"/digest/* | sed "s|^|$TARGET_REPO@|")
+          docker buildx imagetools create -t "$tag" \
+            --annotation "index:com.lotuswebagency.ci.run-id=$GITHUB_RUN_ID" \
+            --annotation "index:com.lotuswebagency.ci.run-attempt=$GITHUB_RUN_ATTEMPT" \
+            --annotation "index:org.opencontainers.image.revision=$GITHUB_SHA" \
+            $(cut -d' ' -f1 "$RUNNER_TEMP"/digest/* | sed "s|^|$TARGET_REPO@|")
           docker buildx imagetools inspect "$tag"
           mkdir -p "$RUNNER_TEMP/list"
-          printf '%s %s %s\n' "$(docker buildx imagetools inspect "$tag" --format '{{json .Manifest}}' | jq -r .digest)" \
-            "$versions" "$suffix" > "$RUNNER_TEMP/list/list"
+          # The suffix goes last: it is empty for baseline.
+          printf '%s %s %s %s\n' "$(docker buildx imagetools inspect "$tag" --format '{{json .Manifest}}' | jq -r .digest)" \
+            "$versions" "$GITHUB_RUN_ATTEMPT" "$suffix" > "$RUNNER_TEMP/list/list"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: list-${{ matrix.series }}-${{ matrix.uarch }}
@@ -387,7 +410,9 @@ jobs:
         include: ${{ fromJSON(needs.plan.outputs.lists) }}
     name: publish ${{ matrix.series }} ${{ matrix.uarch }}
     runs-on: ubuntu-26.04
-    timeout-minutes: 30
+    # Room for ci/retry.sh's long waits on a throttled registry; a job killed
+    # here has moved no tag it had not verified, and a re-run finishes.
+    timeout-minutes: 90
     environment: release
     permissions:
       contents: read
@@ -415,24 +440,23 @@ jobs:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
       # Tags: <version>, <series> and, for the newest series, latest; -v3 images
-      # carry the suffix on each.
-      - name: Copy to Docker Hub and sign
+      # carry the suffix on each. ci/promote-image.sh copies by digest, signs,
+      # verifies and only then tags, and refuses to move a tag back from a newer
+      # run's list.
+      - name: Copy to Docker Hub, sign, then tag
         env:
           SERIES: ${{ matrix.series }}
           LATEST: ${{ needs.plan.outputs.latest }}
+          # The identity SECURITY.md tells users to verify.
+          COSIGN_VERIFY_FLAGS: >-
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com
+            --certificate-identity https://github.com/${{ github.repository }}/.github/workflows/ci.yml@refs/heads/main
         run: |
-          read -r digest version suffix < "$RUNNER_TEMP/list/list"
+          read -r digest version attempt suffix < "$RUNNER_TEMP/list/list"
           tags=("${version}${suffix}" "${SERIES}${suffix}")
           [ "$SERIES" != "$LATEST" ] || tags+=("latest${suffix}")
-          RETRY_KIND=registry ci/retry.sh regctl image copy "$RELEASE_REPO@$digest" "$HUB_REPO:${tags[0]}"
-          cosign sign --yes --recursive "$HUB_REPO@$digest"
-          for t in "${tags[@]}"; do
-            RETRY_KIND=registry ci/retry.sh regctl image copy "$HUB_REPO@$digest" "$HUB_REPO:$t"
-            [ "$(regctl image digest "$HUB_REPO:$t")" = "$digest" ] || { echo "$HUB_REPO:$t does not point at $digest" >&2; exit 1; }
-          done
-          cosign verify "$HUB_REPO@$digest" \
-            --certificate-identity "https://github.com/${GITHUB_REPOSITORY}/.github/workflows/ci.yml@refs/heads/main" \
-            --certificate-oidc-issuer https://token.actions.githubusercontent.com > /dev/null
+          PROMOTE_RUN_ID="$GITHUB_RUN_ID" PROMOTE_RUN_ATTEMPT="$attempt" PROMOTE_REVISION="$GITHUB_SHA" \
+            ci/promote-image.sh "$RELEASE_REPO" "$digest" "$HUB_REPO" "${tags[@]}"
           echo "published ${tags[*]} -> $digest"
 
   description:

@@ -25,6 +25,13 @@ log_replica_updates = ON
 # sizes thread_pool_size from the quota; thread_handling =
 # one-thread-per-connection (or MYSQL_THREAD_HANDLING) turns it off.
 thread_handling = pool-of-threads
+# connection_control delays a failed login while it holds a pool thread. With
+# the defaults (oversubscribe 3, stall limit 500 ms) a dozen clients retrying a
+# wrong password stall every group and no login gets through, the healthcheck's
+# included. Both are needed: room for the sleeping threads, and a quick stall
+# check once a group fills up.
+thread_pool_oversubscribe = 64
+thread_pool_stall_limit = 10
 mysqlx = 0
 # Provisioning a standby is CLONE INSTANCE, so load the plugin at startup
 # instead of leaving every deploy to INSTALL PLUGIN by hand.

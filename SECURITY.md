@@ -3,7 +3,7 @@
 ## Reporting a vulnerability
 
 Report privately, not in a public issue. Use
-[GitHub private vulnerability reporting](https://github.com/LotusWebAgency/mysql-percona/security/advisories/new)
+[GitHub private vulnerability reporting](https://github.com/LotusWebAgency/docker-images-mysql-percona/security/advisories/new)
 on this repository.
 
 Useful in a report: the tag or digest, the CVE or a reproduction, and what an attacker gets. If you
@@ -48,14 +48,16 @@ reach Docker Hub; pull requests from this repository and `develop` push build st
 ## Verifying what you pulled
 
 Published digests carry an SBOM, SLSA provenance (`mode=max`) and a keyless Cosign signature. The build
-verifies its own signature before it finishes.
+verifies its own signature before it moves any tag to the image, and never moves a tag back to an older run's image.
 
 ```sh
 cosign verify \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-  --certificate-identity 'https://github.com/LotusWebAgency/mysql-percona/.github/workflows/ci.yml@refs/heads/main' \
+  --certificate-identity 'https://github.com/LotusWebAgency/docker-images-mysql-percona/.github/workflows/ci.yml@refs/heads/main' \
   lotuswebagency/mysql-percona:8.4
 ```
+
+Images built before 2026-12-21 were signed under the previous repository name. Verify them with `--certificate-identity 'https://github.com/LotusWebAgency/mysql-percona/.github/workflows/ci.yml@refs/heads/main'`.
 
 Verify by digest, not by tag, in production. The tag moves every week.
 

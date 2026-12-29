@@ -10,7 +10,7 @@ container's limits on every start, and includes XtraBackup at the same version a
 
 - **Fast.** PGO and LTO, trained on Percona's test suite plus a sysbench OLTP run: 7 to 18% more
   throughput than `percona/percona-server:8.4` and `mysql:8.4` with identical settings
-  ([benchmarks](https://github.com/LotusWebAgency/mysql-percona#benchmarks)).
+  ([benchmarks](https://github.com/LotusWebAgency/docker-images-mysql-percona#benchmarks)).
 - **Sized to the container.** The buffer pool, redo log and thread pool follow `--memory` and
   `--cpus`. On disk-bound workloads that is +20 to 200% over the 128 MB default.
 - **Backups included.** XtraBackup full, incremental, streamed and compressed backups, plus CLONE
@@ -23,8 +23,8 @@ container's limits on every start, and includes XtraBackup at the same version a
 - **Drop-in.** The familiar `MYSQL_*` variables and `/docker-entrypoint-initdb.d` of the docker-library images;
   data directories from `dementev/mysql-percona` and `percona/percona-server` start as they are.
 
-[GitHub](https://github.com/LotusWebAgency/mysql-percona) ·
-[Full documentation](https://github.com/LotusWebAgency/mysql-percona#readme) ·
+[GitHub](https://github.com/LotusWebAgency/docker-images-mysql-percona) ·
+[Full documentation](https://github.com/LotusWebAgency/docker-images-mysql-percona#readme) ·
 [Lotus Web Agency](https://lotuswebagency.com/)
 
 ## Quick start
@@ -34,6 +34,7 @@ services:
   db:
     image: lotuswebagency/mysql-percona:8.4
     restart: unless-stopped
+    stop_grace_period: 2m   # Docker's 10 s is too short for a clean shutdown
     mem_limit: 4g        # buffer pool and redo log: 2 GB each
     cpus: 2              # thread pool size: 2
     environment:
@@ -53,6 +54,10 @@ volumes:
 
 Scripts in `/docker-entrypoint-initdb.d` (`.sh`, `.sql`, compressed `.sql`) run once on an empty data
 directory; scripts in `/docker-entrypoint-always.d` run on every start.
+
+The healthcheck fails until init scripts have finished. A first start that fails or is interrupted leaves a
+marker in the data directory, and later starts refuse it until the volume is removed or emptied
+([details](https://github.com/LotusWebAgency/docker-images-mysql-percona#first-start)).
 
 ## Tags
 
@@ -86,14 +91,15 @@ Variables that carry a value (passwords, names, sizes) also have a `_FILE` form 
 
 Without a memory limit InnoDB keeps 128 MB; set `MYSQL_INNODB_BUFFER_POOL_SIZE`. Your own `*.cnf`
 files go in `/etc/mysql/conf.d/`. All variables and defaults:
-[configuration reference](https://github.com/LotusWebAgency/mysql-percona#configuration).
+[configuration reference](https://github.com/LotusWebAgency/docker-images-mysql-percona#configuration).
 
 ## Image facts
 
 - Port `3306`. User `mysql`, UID and GID 1001. Data in `/var/lib/mysql`. Built-in healthcheck.
-- Defaults: `utf8mb4`, GTID on, strict SQL mode, `skip-name-resolve`, `local_infile` off.
-- TLS 1.2 and 1.3 with an auto-generated certificate. Mount your own at `/etc/mysql/ssl/` for
-  `VERIFY_IDENTITY`.
+- Defaults: `utf8mb4`, GTID on, strict SQL mode without `ONLY_FULL_GROUP_BY`, `skip-name-resolve`,
+  `local_infile` off.
+- TLS 1.2 and 1.3 with an auto-generated certificate, kept in the data directory so the CA survives image
+  updates. Mount your own at `/etc/mysql/ssl/` for `VERIFY_IDENTITY`.
 - No X Protocol (33060) and no PMM client; run `percona/pmm-client` as a sidecar.
 
 ## Backups
@@ -104,7 +110,7 @@ docker exec db xtrabackup --prepare --target-dir=/backup/full
 ```
 
 Incremental, streamed, replica and CLONE recipes:
-[Backups](https://github.com/LotusWebAgency/mysql-percona#backups).
+[Backups](https://github.com/LotusWebAgency/docker-images-mysql-percona#backups).
 
 ## Hardened deployment
 
@@ -152,28 +158,35 @@ That gain comes mostly from sizing: ours gives InnoDB 2 GB and a thread pool, th
 ```sh
 cosign verify lotuswebagency/mysql-percona:8.4 \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-  --certificate-identity 'https://github.com/LotusWebAgency/mysql-percona/.github/workflows/ci.yml@refs/heads/main'
+  --certificate-identity 'https://github.com/LotusWebAgency/docker-images-mysql-percona/.github/workflows/ci.yml@refs/heads/main'
 ```
+
+Images built before 2026-12-21 were signed under the previous repository name. Verify them with `--certificate-identity 'https://github.com/LotusWebAgency/mysql-percona/.github/workflows/ci.yml@refs/heads/main'`.
 
 ## Migrating
 
 - From `dementev/mysql-percona`: same UID, paths and variables
-  ([what changes](https://github.com/LotusWebAgency/mysql-percona#migrating)).
+  ([what changes](https://github.com/LotusWebAgency/docker-images-mysql-percona#migrating)).
 - From `percona/percona-server`:
-  [socket, config and telemetry notes](https://github.com/LotusWebAgency/mysql-percona#coming-from-perconapercona-server).
+  [socket, config and telemetry notes](https://github.com/LotusWebAgency/docker-images-mysql-percona#coming-from-perconapercona-server).
 - From 8.4 to 9.7: a one-way upgrade. Back up first and move accounts off `mysql_native_password`.
 
-## More images from Lotus Web Agency
+## Related images
+
+The Lotus Web Agency image family on Docker Hub:
 
 | Image | What it does |
 |---|---|
-| [`dementev/angie`](https://hub.docker.com/r/dementev/angie) — [source](https://github.com/vdementev/angie-docker) | Public-facing reverse proxy and TLS terminator — Angie, the nginx fork, with brotli, zstd and cache-purge |
-| [`dementev/nginx`](https://hub.docker.com/r/dementev/nginx) — [source](https://github.com/vdementev/nginx-docker) | Static sites and SPAs behind that proxy — brotli/zstd siblings, Prometheus stub_status |
-| [`lotuswebagency/php`](https://hub.docker.com/r/lotuswebagency/php) — [source](https://github.com/LotusWebAgency/php) | PHP 7.0 → 8.5 compiled from source on Wolfi, hardened and signed — successor to the deprecated `dementev/php-fpm-with-ext` |
-| [`lotuswebagency/nginx-nodejs`](https://hub.docker.com/r/lotuswebagency/nginx-nodejs) — [source](https://github.com/LotusWebAgency/nginx-nodejs) | Rootless Node.js runtime behind Nginx, with sanitized logs and optional Loki delivery |
-| **[`lotuswebagency/mysql-percona`](https://hub.docker.com/r/lotuswebagency/mysql-percona)** — this image | Percona Server for MySQL 8.4 and 9.7 LTS with XtraBackup, compiled from source with PGO and hardened — the from-source successor to `dementev/mysql-percona` |
-| [`dementev/mysql-percona`](https://hub.docker.com/r/dementev/mysql-percona) — [source](https://github.com/vdementev/mysql-percona-docker) | Percona Server for MySQL 8.4 LTS, XtraBackup built in, no root inside |
-| [`dementev/adminer`](https://hub.docker.com/r/dementev/adminer) — [source](https://github.com/vdementev/adminer-docker) | Adminer 6 with every driver it supports, for reaching any of the above |
+| [`lotuswebagency/php`](https://hub.docker.com/r/lotuswebagency/php) — [source](https://github.com/LotusWebAgency/docker-images-php) | PHP 7.0 to 8.5 compiled from source on Wolfi, hardened and signed |
+| [`lotuswebagency/mysql-percona`](https://hub.docker.com/r/lotuswebagency/mysql-percona) — [source](https://github.com/LotusWebAgency/docker-images-mysql-percona) | Percona Server for MySQL 8.4 and 9.7 LTS with XtraBackup, compiled from source with PGO and hardened |
+| [`lotuswebagency/nginx-nodejs`](https://hub.docker.com/r/lotuswebagency/nginx-nodejs) — [source](https://github.com/LotusWebAgency/docker-images-nginx-nodejs) | Rootless Node.js runtime behind Nginx, with sanitized logs and optional Loki delivery |
+| [`lotuswebagency/angie`](https://hub.docker.com/r/lotuswebagency/angie) — [source](https://github.com/LotusWebAgency/docker-images-angie) | Public-facing reverse proxy and TLS terminator: Angie, the nginx fork, with brotli, zstd and cache-purge |
+| [`lotuswebagency/nginx`](https://hub.docker.com/r/lotuswebagency/nginx) — [source](https://github.com/LotusWebAgency/docker-images-nginx) | nginx mainline for static sites and SPAs behind that proxy |
+| [`lotuswebagency/adminer`](https://hub.docker.com/r/lotuswebagency/adminer) — [source](https://github.com/LotusWebAgency/docker-images-adminer) | Adminer 6 with ten database drivers and native dumps and restores, for reaching the databases above |
+| [`lotuswebagency/deploy`](https://hub.docker.com/r/lotuswebagency/deploy) — [source](https://github.com/LotusWebAgency/docker-images-deploy) | Docker CLI, buildx, compose, ssh, rsync and friends for CI and deploy jobs, with an sshd sidecar mode |
+| [`lotuswebagency/postgres`](https://hub.docker.com/r/lotuswebagency/postgres) — [source](https://github.com/LotusWebAgency/docker-images-postgres) | Percona Server for PostgreSQL 19 compiled from source on Wolfi, with pgvector, pg_cron and pg_tde, a drop-in for the official image |
+
+Built by [Lotus Web Agency](https://lotuswebagency.com) and [Vasilii Dementev](https://vasiliidementev.com).
 
 ## About
 
@@ -181,8 +194,8 @@ Built and maintained by [Vasilii Dementev](https://vasiliidementev.com) at
 [Lotus Web Agency](https://lotuswebagency.com/). All our open-source work:
 [lotuswebagency.com/open-source](https://lotuswebagency.com/open-source/).
 
-Issues and pull requests: [GitHub](https://github.com/LotusWebAgency/mysql-percona). Security reports:
-[SECURITY.md](https://github.com/LotusWebAgency/mysql-percona/blob/main/SECURITY.md). Packaging is
+Issues and pull requests: [GitHub](https://github.com/LotusWebAgency/docker-images-mysql-percona). Security reports:
+[SECURITY.md](https://github.com/LotusWebAgency/docker-images-mysql-percona/blob/main/SECURITY.md). Packaging is
 MIT licensed; Percona Server and XtraBackup are GPL-2.0, with license texts in
 `/usr/share/licenses/` and source details in
-[NOTICE](https://github.com/LotusWebAgency/mysql-percona/blob/main/NOTICE).
+[NOTICE](https://github.com/LotusWebAgency/docker-images-mysql-percona/blob/main/NOTICE).

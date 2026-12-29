@@ -2,7 +2,7 @@
 # Percona Server for MySQL and Percona XtraBackup compiled from source on Wolfi.
 # Building from source is what keeps the runtime small: the Debian packages
 # hard-depend on curl, gnupg, perl, systemd, a telemetry agent and -dev headers.
-ARG BASE_IMAGE=cgr.dev/chainguard/wolfi-base:latest@sha256:a3d83c66a74e1b56efd55040a69a92e1f7b6d23176636e404379be291b7902f2
+ARG BASE_IMAGE=cgr.dev/chainguard/wolfi-base:latest@sha256:0832f44406b8c9adac5783a829e2cae1daa7a7f32f56e61135f13151995385fc
 
 # SERIES picks patches/<series>/{common,server,xtrabackup}/ and the config/<series>/
 # overlay; the versions must belong to it.
@@ -231,7 +231,7 @@ ARG SERIES PS_VERSION PXB_VERSION UARCH PGO
 LABEL org.opencontainers.image.title="mysql-percona" \
       org.opencontainers.image.description="Percona Server for MySQL compiled from source on Wolfi, XtraBackup included, auto TLS, Docker-secrets support, unprivileged mysql user." \
       org.opencontainers.image.url="https://hub.docker.com/r/lotuswebagency/mysql-percona" \
-      org.opencontainers.image.source="https://github.com/LotusWebAgency/mysql-percona" \
+      org.opencontainers.image.source="https://github.com/LotusWebAgency/docker-images-mysql-percona" \
       org.opencontainers.image.vendor="Lotus Web Agency" \
       org.opencontainers.image.authors="Vasilii Dementev https://vasiliidementev.com" \
       org.opencontainers.image.licenses="MIT AND GPL-2.0-only" \
@@ -297,8 +297,9 @@ VOLUME ["/var/lib/mysql"]
 # ER_ACCESS_DENIED. 'ping'@'localhost' authenticates by the socket's OS user
 # (auth_socket), which ignores the password; 'pong' is only for a
 # super_read_only standby whose datadir still has the older password account.
+# The marker: the temporary init server answers for a moment before it stops.
 HEALTHCHECK --start-interval=15s --interval=10s --timeout=3s --start-period=60s --retries=3 \
-    CMD MYSQL_PWD=pong mysql --protocol=socket --user=ping --connect-timeout=1 \
+    CMD test ! -e /var/lib/mysql/.init-incomplete && MYSQL_PWD=pong mysql --protocol=socket --user=ping --connect-timeout=1 \
         --batch --skip-column-names --execute='SELECT 1' >/dev/null 2>&1
 
 # Numeric, so Kubernetes runAsNonRoot can verify it without a runAsUser.

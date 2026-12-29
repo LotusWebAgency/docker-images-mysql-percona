@@ -118,6 +118,10 @@ sized() {
 cpus="$(docker run --rm --network none --label claude.adhoc=1 --entrypoint nproc "$IMAGE")"
 sized "2g limit, 2 CPUs" "1024 1024 pool-of-threads 2" --memory=2g --cpus=2
 sized "6g limit, 1.5 CPUs" "3072 3072 pool-of-threads 2" --memory=6g --cpus=1.5
+# 3% of the limit on 8.4, whose own default follows the host's RAM; 9.x has 1G.
+case "$(q "${RUN_ID}-sz" 'SELECT @@version')" in 8.4.*) want=184 ;; *) want=1024 ;; esac
+got="$(q "${RUN_ID}-sz" 'SELECT @@temptable_max_ram DIV 1048576')"
+[ "$got" = "$want" ] && pass "6g limit: temptable_max_ram ${got}M" || fail "temptable_max_ram: expected ${want}M, got '${got}'"
 sized "env overrides" "512 512 one-thread-per-connection $cpus" --memory=2g -e MYSQL_INNODB_BUFFER_POOL_SIZE=512M \
     -e MYSQL_THREAD_HANDLING=one-thread-per-connection
 sized "env redo and pool size" "1024 256 pool-of-threads 3" --memory=2g -e MYSQL_INNODB_REDO_LOG_CAPACITY=256M \

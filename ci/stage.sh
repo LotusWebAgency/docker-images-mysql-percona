@@ -10,6 +10,8 @@
 # carries ci/stage-key.sh's content key; ARCH is the runner's.
 # Env: STAGE_REPO (ghcr.io/<owner>/mysql-percona/stage), TOOLCHAIN_LOCK (ci/lock.sh),
 # FORCE=1 rebuilds an existing stage, PUSH=0 (fork PRs) refuses to build one.
+# A stage is absent only when the registry says 404: any other lookup error,
+# once ci/retry.sh has given up on it, fails the job instead of recompiling.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 mode="$1"; kind="$2"; series="$3"; uarch="${4:-baseline}"
@@ -25,7 +27,15 @@ ref() {
     *) echo "stage.sh: unknown kind $1" >&2; exit 1 ;;
   esac
 }
-exists() { regctl manifest head "$1" >/dev/null 2>&1; }
+# In an `if`, so errexit is off inside: every failure is handled by hand.
+exists() {
+  local err rc=0
+  err="$(ci/retry.sh regctl manifest head "$1" 2>&1 >/dev/null)" || rc=$?
+  [ "$rc" -ne 0 ] || return 0
+  grep -q '\[http 404\]' <<<"$err" && return 1
+  printf '%s\nstage.sh: cannot tell whether %s exists\n' "$err" "$1" >&2
+  exit 1
+}
 
 target="$(ref "$kind")"
 [ "$mode" = ref ] && { echo "$target"; exit 0; }
